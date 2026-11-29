@@ -236,6 +236,7 @@ service cloud.firestore {
                isValidStringOpt(data, 'replyToSender', 80) &&
                isValidBoolOpt(data, 'forwarded') &&
                (!('reactions' in data) || (data.reactions is map && data.reactions.size() <= 10)) &&
+               (!('readBy' in data) || isValidBoundedList(data.readBy, 2)) &&
                (!('editedAt' in data) || data.editedAt == null || (data.editedAt is timestamp && data.editedAt <= request.time)) &&
                (!('deletedAt' in data) || data.deletedAt == null || (data.deletedAt is timestamp && data.deletedAt <= request.time));
       }
@@ -253,7 +254,7 @@ service cloud.firestore {
                            'chatId', 'senderId', 'senderName', 'participantIds', 'type', 'text',
                            'mediaUrl', 'mediaName', 'mediaSizeBytes', 'voiceDurationMs',
                            'replyToId', 'replyToText', 'replyToSender', 'forwarded',
-                           'deliveryStatus', 'reactions', 'editedAt', 'deletedAt', 'timestamp', 'updatedAt'
+                           'deliveryStatus', 'readBy', 'reactions', 'editedAt', 'deletedAt', 'timestamp', 'updatedAt'
                          ]) &&
                          isValidChatMessage(incoming());
 
@@ -268,7 +269,7 @@ service cloud.firestore {
                          incoming().timestamp == existing().timestamp &&
                          (
                            (existing().senderId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['text', 'editedAt', 'deletedAt', 'updatedAt'])) ||
-                           incoming().diff(existing()).affectedKeys().hasOnly(['deliveryStatus', 'reactions', 'updatedAt'])
+                           incoming().diff(existing()).affectedKeys().hasOnly(['deliveryStatus', 'readBy', 'reactions', 'updatedAt'])
                          );
 
         allow delete: if isSignedIn() && existing().senderId == request.auth.uid;
@@ -351,6 +352,7 @@ service cloud.firestore {
                isValidStringOpt(data, 'replyToText', 300) &&
                isValidStringOpt(data, 'replyToSender', 80) &&
                (!('reactions' in data) || (data.reactions is map && data.reactions.size() <= 50)) &&
+               (!('readBy' in data) || isValidBoundedList(data.readBy, 100)) &&
                (!('editedAt' in data) || data.editedAt == null || (data.editedAt is timestamp && data.editedAt <= request.time)) &&
                (!('deletedAt' in data) || data.deletedAt == null || (data.deletedAt is timestamp && data.deletedAt <= request.time));
       }
@@ -367,7 +369,7 @@ service cloud.firestore {
                          incoming().keys().hasOnly([
                            'groupId', 'senderId', 'senderName', 'memberIds', 'type', 'text',
                            'mediaUrl', 'mediaName', 'mediaSizeBytes', 'voiceDurationMs',
-                           'replyToId', 'replyToText', 'replyToSender', 'reactions',
+                           'replyToId', 'replyToText', 'replyToSender', 'reactions', 'readBy',
                            'editedAt', 'deletedAt', 'timestamp', 'updatedAt'
                          ]) &&
                          isValidGroupMessage(incoming());
@@ -382,7 +384,7 @@ service cloud.firestore {
                          incoming().timestamp == existing().timestamp &&
                          (
                            (existing().senderId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['text', 'editedAt', 'deletedAt', 'updatedAt'])) ||
-                           incoming().diff(existing()).affectedKeys().hasOnly(['reactions', 'updatedAt'])
+                           incoming().diff(existing()).affectedKeys().hasOnly(['reactions', 'readBy', 'updatedAt'])
                          );
 
         allow delete: if isSignedIn() && existing().senderId == request.auth.uid;
@@ -433,12 +435,12 @@ service cloud.firestore {
       allow delete: if isSignedIn() && existing().userId == request.auth.uid;
     }
 
-    // --- 5. CALLS (WebRTC Signaling & History) ---
+    // --- 5. CALLS (WebRTC Signaling & History — 1-to-1 and Group Calls) ---
     function isValidCallSession(data) {
       return data.callerId is string && data.callerId.size() >= 1 && data.callerId.size() <= 128 &&
              data.receiverId is string && data.receiverId.size() >= 1 && data.receiverId.size() <= 128 &&
-             isValidBoundedList(data.participantIds, 2) &&
-             data.participantIds.size() == 2 &&
+             isValidBoundedList(data.participantIds, 16) &&
+             data.participantIds.size() >= 2 &&
              data.callType in ['VOICE', 'VIDEO'] &&
              data.status in ['RINGING', 'ACCEPTED', 'REJECTED', 'ENDED', 'MISSED'] &&
              data.startedAt is timestamp && data.startedAt <= request.time &&
@@ -449,6 +451,11 @@ service cloud.firestore {
              isValidStringOpt(data, 'receiverPhotoUrl', 120000) &&
              isValidStringOpt(data, 'offerSdp', 50000) &&
              isValidStringOpt(data, 'answerSdp', 50000) &&
+             isValidBoolOpt(data, 'groupCall') &&
+             isValidStringOpt(data, 'groupId', 128) &&
+             isValidStringOpt(data, 'groupName', 80) &&
+             (!('groupCall' in data) || data.groupCall != true || (data.groupId is string && data.groupId.size() >= 1 && data.groupId.size() <= 128)) &&
+             (!('activeParticipantIds' in data) || isValidBoundedList(data.activeParticipantIds, 16)) &&
              (!('callerCandidates' in data) || isValidBoundedList(data.callerCandidates, 200)) &&
              (!('receiverCandidates' in data) || isValidBoundedList(data.receiverCandidates, 200)) &&
              (!('endedAt' in data) || data.endedAt == null || (data.endedAt is timestamp && data.endedAt <= request.time));
@@ -468,6 +475,7 @@ service cloud.firestore {
                          'receiverId', 'receiverName', 'receiverPhotoUrl',
                          'participantIds', 'callType', 'status',
                          'offerSdp', 'answerSdp', 'callerCandidates', 'receiverCandidates',
+                         'groupCall', 'groupId', 'groupName', 'activeParticipantIds',
                          'startedAt', 'endedAt', 'updatedAt'
                        ]) &&
                        isValidCallSession(incoming());
@@ -484,10 +492,63 @@ service cloud.firestore {
                        incoming().participantIds == existing().participantIds &&
                        incoming().startedAt == existing().startedAt &&
                        incoming().diff(existing()).affectedKeys().hasOnly([
-                         'status', 'offerSdp', 'answerSdp', 'callerCandidates', 'receiverCandidates', 'endedAt', 'updatedAt'
+                         'status', 'offerSdp', 'answerSdp', 'callerCandidates', 'receiverCandidates',
+                         'activeParticipantIds', 'endedAt', 'updatedAt'
                        ]);
 
       allow delete: if isSignedIn() && existing().callerId == request.auth.uid;
+
+      // --- 5b. PAIRWISE GROUP CALL WEBRTC SIGNALS ---
+      function isValidGroupSignal(data) {
+        return data.callId is string && data.callId == callId &&
+               isValidBoundedList(data.participantIds, 2) &&
+               data.participantIds.size() == 2 &&
+               data.callerId is string && data.callerId in data.participantIds &&
+               isValidStringOpt(data, 'offerSdp', 50000) &&
+               isValidStringOpt(data, 'answerSdp', 50000) &&
+               (!('callerCandidates' in data) || isValidBoundedList(data.callerCandidates, 200)) &&
+               (!('receiverCandidates' in data) || isValidBoundedList(data.receiverCandidates, 200)) &&
+               data.createdAt is timestamp && data.createdAt <= request.time &&
+               data.updatedAt is timestamp && data.updatedAt <= request.time;
+      }
+
+      match /signals/{pairId} {
+        allow get: if isSignedIn() && (
+          (resource == null && (
+            request.auth.uid in pairId.split('__') ||
+            pairId.matches('^' + request.auth.uid + '__.*') ||
+            pairId.matches('.*__' + request.auth.uid + '$')
+          )) ||
+          (resource != null && request.auth.uid in existing().participantIds)
+        );
+        allow list: if isSignedIn() && request.auth.uid in existing().participantIds;
+
+        allow create: if isSignedIn() &&
+                         isValidId(callId) &&
+                         isValidId(pairId) &&
+                         request.auth.uid in incoming().participantIds &&
+                         incoming().keys().hasAll(['callId', 'participantIds', 'callerId', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly([
+                           'callId', 'participantIds', 'callerId', 'offerSdp', 'answerSdp',
+                           'callerCandidates', 'receiverCandidates', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidGroupSignal(incoming());
+
+        allow update: if isSignedIn() &&
+                         isValidId(callId) &&
+                         isValidId(pairId) &&
+                         request.auth.uid in existing().participantIds &&
+                         isValidGroupSignal(incoming()) &&
+                         incoming().callId == existing().callId &&
+                         incoming().participantIds == existing().participantIds &&
+                         incoming().callerId == existing().callerId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'offerSdp', 'answerSdp', 'callerCandidates', 'receiverCandidates', 'updatedAt'
+                         ]);
+
+        allow delete: if isSignedIn() && request.auth.uid in existing().participantIds;
+      }
     }
 
     // --- 6. EXACT-MATCH PHONE LOOKUP (Get-only; listing/scraping strictly denied) ---

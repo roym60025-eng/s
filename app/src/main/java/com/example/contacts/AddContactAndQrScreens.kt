@@ -37,6 +37,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -89,8 +90,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -242,6 +245,7 @@ private fun AddByPhoneTabContent(
     onDeleteSaved: (SavedContact) -> Unit
 ) {
     var showCountryPicker by remember { mutableStateOf(false) }
+    val focusManager = LocalFocusManager.current
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -301,7 +305,18 @@ private fun AddByPhoneTabContent(
                             label = { Text("Phone number") },
                             placeholder = { Text("9876543210") },
                             singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Phone,
+                                imeAction = ImeAction.Search
+                            ),
+                            keyboardActions = KeyboardActions(
+                                onSearch = {
+                                    focusManager.clearFocus()
+                                    if (!state.isSearching && state.phoneInput.filter { it.isDigit() }.length >= 6) {
+                                        onSearch()
+                                    }
+                                }
+                            ),
                             shape = RoundedCornerShape(16.dp),
                             modifier = Modifier
                                 .weight(1f)

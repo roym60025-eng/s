@@ -79,9 +79,13 @@ class ContactsViewModel(
     }
 
     fun onPhoneInputChanged(raw: String) {
-        val cleaned = raw.filter { it.isDigit() || it == '+' }.take(16)
+        val hasLeadingPlus = raw.trimStart().startsWith("+")
+        val digitsOnly = raw.filter { it.isDigit() }.take(15)
+        val cleaned = if (hasLeadingPlus) "+$digitsOnly" else digitsOnly
+        val matchedCountry = if (hasLeadingPlus) InputValidator.matchCountryForPhone(cleaned) else null
         _uiState.update {
             it.copy(
+                selectedCountry = matchedCountry ?: it.selectedCountry,
                 phoneInput = cleaned,
                 errorMessage = null,
                 infoMessage = null,
@@ -97,11 +101,12 @@ class ContactsViewModel(
             _uiState.update { it.copy(errorMessage = "Enter a valid phone number (at least 6 digits).") }
             return
         }
-        val formattedDisplay = if (state.phoneInput.trim().startsWith("+")) {
-            state.phoneInput.trim()
-        } else {
-            "${state.selectedCountry.dialCode}$digits"
-        }
+        val formattedDisplay = InputValidator.formatE164(state.selectedCountry.dialCode, state.phoneInput)
+            ?: if (state.phoneInput.trim().startsWith("+")) {
+                state.phoneInput.trim()
+            } else {
+                "${state.selectedCountry.dialCode}$digits"
+            }
 
         viewModelScope.launch {
             _uiState.update {

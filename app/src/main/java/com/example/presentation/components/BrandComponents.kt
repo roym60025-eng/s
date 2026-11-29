@@ -1,10 +1,18 @@
 package com.example.presentation.components
 
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.StartOffset
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -25,13 +33,16 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.DoneAll
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -458,7 +469,8 @@ fun UserAvatar(
     size: Dp = 48.dp,
     isOnline: Boolean = false,
     hasStatusRing: Boolean = false,
-    statusViewed: Boolean = false
+    statusViewed: Boolean = false,
+    localPreviewUri: Any? = null
 ) {
     val palette = AppThemeTokens.current
     val initial = name.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "M"
@@ -479,6 +491,8 @@ fun UserAvatar(
         Modifier
     }
 
+    val effectiveModel: Any? = localPreviewUri ?: photoUrl?.takeIf { it.isNotBlank() }
+
     Box(modifier = modifier.size(size)) {
         Box(
             modifier = Modifier
@@ -488,18 +502,17 @@ fun UserAvatar(
                 .background(MaterialTheme.colorScheme.primaryContainer),
             contentAlignment = Alignment.Center
         ) {
-            if (!photoUrl.isNullOrBlank()) {
+            Text(
+                text = initial,
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.onPrimaryContainer
+            )
+            if (effectiveModel != null) {
                 AsyncImage(
-                    model = photoUrl,
+                    model = effectiveModel,
                     contentDescription = "$name avatar",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
-                )
-            } else {
-                Text(
-                    text = initial,
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                    color = MaterialTheme.colorScheme.onPrimaryContainer
                 )
             }
         }
@@ -521,27 +534,72 @@ fun UserAvatar(
 @Composable
 fun DeliveryTickIcon(
     status: DeliveryStatus,
-    tintDefault: Color = MaterialTheme.colorScheme.onSurfaceVariant
+    modifier: Modifier = Modifier,
+    tintDefault: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+    size: Dp = 15.dp,
+    pendingSync: Boolean = false
 ) {
-    when (status) {
-        DeliveryStatus.SENT -> Icon(
-            imageVector = Icons.Default.Check,
-            contentDescription = "Sent",
-            tint = tintDefault,
-            modifier = Modifier.size(15.dp)
+    val isDark = AppThemeTokens.current.isDark
+    val readTint = if (isDark) ReadBlueTick else Color(0xFF0284C7)
+    val targetTint = if (!pendingSync && status == DeliveryStatus.READ) readTint else tintDefault
+    val animatedTint by animateColorAsState(
+        targetValue = targetTint,
+        animationSpec = tween(durationMillis = 240),
+        label = "delivery_tick_tint"
+    )
+    val contentDesc = when {
+        pendingSync -> stringResource(R.string.delivery_status_pending)
+        status == DeliveryStatus.SENT -> stringResource(R.string.delivery_status_sent)
+        status == DeliveryStatus.DELIVERED -> stringResource(R.string.delivery_status_delivered)
+        else -> stringResource(R.string.delivery_status_read)
+    }
+
+    Crossfade(
+        targetState = if (pendingSync) 0 else if (status == DeliveryStatus.SENT) 1 else 2,
+        animationSpec = tween(durationMillis = 200),
+        label = "delivery_tick_icon",
+        modifier = modifier
+    ) { mode ->
+        Icon(
+            imageVector = when (mode) {
+                0 -> Icons.Default.Schedule
+                1 -> Icons.Default.Check
+                else -> Icons.Default.DoneAll
+            },
+            contentDescription = contentDesc,
+            tint = animatedTint,
+            modifier = Modifier.size(size)
         )
-        DeliveryStatus.DELIVERED -> Icon(
-            imageVector = Icons.Default.DoneAll,
-            contentDescription = "Delivered",
-            tint = tintDefault,
-            modifier = Modifier.size(15.dp)
-        )
-        DeliveryStatus.READ -> Icon(
-            imageVector = Icons.Default.DoneAll,
-            contentDescription = "Read",
-            tint = ReadBlueTick,
-            modifier = Modifier.size(15.dp)
-        )
+    }
+}
+
+@Composable
+fun OfflineQueueBanner(modifier: Modifier = Modifier) {
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.95f),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("offline_queue_banner")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.CloudOff,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.size(16.dp)
+            )
+            Text(
+                text = stringResource(R.string.chat_offline_banner),
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                color = MaterialTheme.colorScheme.onSecondaryContainer
+            )
+        }
     }
 }
 
@@ -563,12 +621,105 @@ fun PulsingLiveDot(modifier: Modifier = Modifier) {
 }
 
 @Composable
+fun AnimatedTypingDots(
+    modifier: Modifier = Modifier,
+    color: Color = AppThemeTokens.current.accentColor,
+    dotSize: Dp = 7.dp,
+    spacing: Dp = 4.dp
+) {
+    val transition = rememberInfiniteTransition(label = "typing_dots")
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(spacing),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        repeat(3) { index ->
+            val progress by transition.animateFloat(
+                initialValue = 0f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 480, easing = FastOutSlowInEasing),
+                    repeatMode = RepeatMode.Reverse,
+                    initialStartOffset = StartOffset(index * 150)
+                ),
+                label = "typing_dot_$index"
+            )
+            Box(
+                modifier = Modifier
+                    .size(dotSize)
+                    .graphicsLayer {
+                        translationY = -3.5.dp.toPx() * progress
+                        val scale = 0.85f + (0.2f * progress)
+                        scaleX = scale
+                        scaleY = scale
+                        alpha = 0.45f + (0.55f * progress)
+                    }
+                    .clip(CircleShape)
+                    .background(color)
+            )
+        }
+    }
+}
+
+@Composable
+fun TypingIndicatorBubble(
+    peerName: String,
+    peerPhotoUrl: String?,
+    modifier: Modifier = Modifier
+) {
+    val palette = AppThemeTokens.current
+    val resolvedName = peerName.ifBlank { "Contact" }
+    val cd = stringResource(R.string.chat_typing_indicator_cd, resolvedName)
+    val bubbleShape = RoundedCornerShape(
+        topStart = 16.dp,
+        topEnd = 16.dp,
+        bottomStart = 4.dp,
+        bottomEnd = 16.dp
+    )
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp)
+            .semantics(mergeDescendants = true) { contentDescription = cd }
+            .testTag("typing_indicator_bubble"),
+        verticalAlignment = Alignment.Bottom,
+        horizontalArrangement = Arrangement.Start
+    ) {
+        UserAvatar(
+            name = resolvedName,
+            photoUrl = peerPhotoUrl,
+            size = 28.dp
+        )
+        Spacer(modifier = Modifier.width(6.dp))
+        Surface(
+            shape = bubbleShape,
+            color = palette.incomingBubbleColor,
+            shadowElevation = 0.8.dp
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                AnimatedTypingDots(
+                    color = palette.accentColor,
+                    dotSize = 7.dp,
+                    spacing = 5.dp
+                )
+            }
+        }
+    }
+}
+
+@Composable
 fun EmptyIllustrationState(
     drawableRes: Int? = null,
     title: String,
     subtitle: String,
     actionLabel: String? = null,
     onAction: (() -> Unit)? = null,
+    secondaryActionLabel: String? = null,
+    onSecondaryAction: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -609,6 +760,12 @@ fun EmptyIllustrationState(
                 colors = ButtonDefaults.buttonColors(containerColor = AppThemeTokens.current.buttonColor)
             ) {
                 Text(actionLabel)
+            }
+        }
+        if (secondaryActionLabel != null && onSecondaryAction != null) {
+            Spacer(modifier = Modifier.height(10.dp))
+            OutlinedButton(onClick = onSecondaryAction) {
+                Text(secondaryActionLabel, color = AppThemeTokens.current.buttonColor)
             }
         }
     }

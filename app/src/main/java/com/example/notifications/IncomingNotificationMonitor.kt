@@ -2,11 +2,13 @@ package com.example.notifications
 
 import android.content.Context
 import android.content.Intent
+import com.example.calls.CallRingtoneController
 import com.example.data.local.PreferencesDataStore
 import com.example.data.repository.AuthAndUserRepository
 import com.example.data.repository.CallRepository
 import com.example.data.repository.ChatRepository
 import com.example.data.repository.GroupRepository
+import com.example.domain.model.CallSession
 import com.example.domain.model.CallStatus
 import com.example.domain.model.CallType
 import com.example.domain.model.UserPrivateSettings
@@ -34,7 +36,8 @@ class IncomingNotificationMonitor(
     private val chatRepository: ChatRepository,
     private val groupRepository: GroupRepository,
     private val callRepository: CallRepository,
-    private val preferencesDataStore: PreferencesDataStore
+    private val preferencesDataStore: PreferencesDataStore,
+    private val callRingtoneController: CallRingtoneController
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -122,6 +125,21 @@ class IncomingNotificationMonitor(
                 var initialized = false
                 val seenChatMessageTime = mutableMapOf<String, Long>()
                 val seenChatUnread = mutableMapOf<String, Int>()
+                val deliveredSyncedTime = mutableMapOf<String, Long>()
+                val deliveredSyncedUnread = mutableMapOf<String, Int>()
+
+                fun maybeAcknowledgeDelivery(roomId: String, msgTimeMs: Long, unreadCount: Int, isViewingThisChat: Boolean, senderId: String?) {
+                    if (isViewingThisChat || unreadCount <= 0 || senderId == uid) return
+                    val lastTime = deliveredSyncedTime[roomId] ?: -1L
+                    val lastUnread = deliveredSyncedUnread[roomId] ?: -1
+                    if (msgTimeMs > lastTime || unreadCount != lastUnread) {
+                        deliveredSyncedTime[roomId] = msgTimeMs
+                        deliveredSyncedUnread[roomId] = unreadCount
+                        launch {
+                            chatRepository.markChatDelivered(roomId)
+                        }
+                    }
+                }
 
                 combine(
                     chatRepository.observeMyChats().catch { emit(emptyList()) },
@@ -144,6 +162,7 @@ class IncomingNotificationMonitor(
 
                             val peerId = room.peerId(uid)
                             val isViewingThisChat = isAppInForeground && activeChatId == room.id
+                            maybeAcknowledgeDelivery(room.id, msgTimeMs, unreadCount, isViewingThisChat, room.lastMessageSenderId)
                             if (unreadCount > 0 &&
                                 room.lastMessage.isNotBlank() &&
                                 room.lastMessageSenderId != null &&
@@ -192,6 +211,8 @@ class IncomingNotificationMonitor(
                         val isViewingThisChat = isAppInForeground && activeChatId == room.id
                         val isMuted = uid in room.mutedBy
                         val isBlocked = peerId in blocked
+
+                        maybeAcknowledgeDelivery(room.id, msgTimeMs, unreadCount, isViewingThisChat, room.lastMessageSenderId)
 
                         if (isNewIncoming && allowMessageNotifications && !isViewingThisChat && !isMuted && !isBlocked) {
                             val senderName = snap.contactNames[peerId]
@@ -298,10 +319,53 @@ class IncomingNotificationMonitor(
                 }
             }
 
-            // 3. Incoming Call Listener (when backgrounded)
+            // 3. Incoming Call Listener (ringtone + background notification + auto-cancel on end)
             launch {
                 var initialized = false
                 val seenCallIds = mutableSetOf<String>()
+                val activeRingingCallIds = mutableSetOf<String>()
+
+                fun isIncomingRingingForMe(call: CallSession, blocked: Set<String>): Boolean {
+                    if (call.callerId in blocked) return false
+                    if (call.groupCall) {
+                        val isLive = call.statusEnum == CallStatus.RINGING || call.statusEnum == CallStatus.ACCEPTED
+                        val notJoinedYet = uid !in call.activeParticipantIds
+                        return isLive && uid in call.participantIds && call.callerId != uid && notJoinedYet
+                    }
+                    return call.receiverId == uid && call.statusEnum == CallStatus.RINGING
+                }
+
+                suspend fun triggerIncomingAlert(call: CallSession, usersMap: Map<String, UserProfile>) {
+                    activeRingingCallIds.add(call.id)
+                    callRingtoneController.startRinging(call.id)
+                    if (!isAppInForeground) {
+                        val isVideo = call.typeEnum == CallType.VIDEO
+                        val kind = if (isVideo) "video" else "voice"
+                        val callerName = call.callerName ?: usersMap[call.callerId]?.displayName ?: "Caller"
+                        val title = if (call.groupCall) {
+                            "${call.groupName ?: "Group"} · $callerName"
+                        } else {
+                            callerName
+                        }
+                        val body = if (call.groupCall) {
+                            "Incoming group $kind call"
+                        } else {
+                            "Incoming $kind call"
+                        }
+                        val callerPhoto = call.callerPhotoUrl ?: usersMap[call.callerId]?.photoUrl
+                        ManojSonaliMessagingService.showNotificationAsync(
+                            context = appContext,
+                            type = "call",
+                            title = title,
+                            body = body,
+                            targetId = call.id,
+                            senderPhotoUrl = callerPhoto,
+                            senderName = callerName,
+                            isVideoCall = isVideo,
+                            silent = true
+                        )
+                    }
+                }
 
                 combine(
                     callRepository.observeCallHistory().catch { emit(emptyList()) },
@@ -313,29 +377,24 @@ class IncomingNotificationMonitor(
                     val allowCalls = settings?.notifyCalls ?: true
                     val blocked = settings?.blockedUserIds.orEmpty().toSet()
 
+                    // Stop ringing & cancel call notifications for calls that are no longer ringing for me
+                    val stillRingingIds = calls
+                        .filter { isIncomingRingingForMe(it, blocked) }
+                        .mapTo(mutableSetOf()) { it.id }
+                    val endedOrAnswered = activeRingingCallIds - stillRingingIds
+                    endedOrAnswered.forEach { oldId ->
+                        activeRingingCallIds.remove(oldId)
+                        callRingtoneController.stopRinging(oldId)
+                        ManojSonaliMessagingService.cancelCallNotification(appContext, oldId)
+                    }
+
                     if (!initialized) {
                         val recentCutoff = System.currentTimeMillis() - 90_000L
                         calls.forEach { call ->
                             seenCallIds.add(call.id)
                             val startedMs = call.startedAt?.toDate()?.time ?: 0L
-                            val isRecentIncoming = call.receiverId == uid &&
-                                call.statusEnum == CallStatus.RINGING &&
-                                call.callerId !in blocked &&
-                                startedMs >= recentCutoff
-                            if (isRecentIncoming && allowCalls && !isAppInForeground) {
-                                val isVideo = call.typeEnum == CallType.VIDEO
-                                val kind = if (isVideo) "video" else "voice"
-                                val callerPhoto = call.callerPhotoUrl ?: usersMap[call.callerId]?.photoUrl
-                                ManojSonaliMessagingService.showNotificationAsync(
-                                    context = appContext,
-                                    type = "call",
-                                    title = call.callerName ?: "Incoming Call",
-                                    body = "Incoming $kind call",
-                                    targetId = call.id,
-                                    senderPhotoUrl = callerPhoto,
-                                    senderName = call.callerName,
-                                    isVideoCall = isVideo
-                                )
+                            if (allowCalls && startedMs >= recentCutoff && isIncomingRingingForMe(call, blocked)) {
+                                triggerIncomingAlert(call, usersMap)
                             }
                         }
                         initialized = true
@@ -345,23 +404,8 @@ class IncomingNotificationMonitor(
                     calls.forEach { call ->
                         if (call.id !in seenCallIds) {
                             seenCallIds.add(call.id)
-                            val isIncomingRinging = call.receiverId == uid &&
-                                call.statusEnum == CallStatus.RINGING &&
-                                call.callerId !in blocked
-                            if (isIncomingRinging && allowCalls && !isAppInForeground) {
-                                val isVideo = call.typeEnum == CallType.VIDEO
-                                val kind = if (isVideo) "video" else "voice"
-                                val callerPhoto = call.callerPhotoUrl ?: usersMap[call.callerId]?.photoUrl
-                                ManojSonaliMessagingService.showNotificationAsync(
-                                    context = appContext,
-                                    type = "call",
-                                    title = call.callerName ?: "Incoming Call",
-                                    body = "Incoming $kind call",
-                                    targetId = call.id,
-                                    senderPhotoUrl = callerPhoto,
-                                    senderName = call.callerName,
-                                    isVideoCall = isVideo
-                                )
+                            if (allowCalls && isIncomingRingingForMe(call, blocked)) {
+                                triggerIncomingAlert(call, usersMap)
                             }
                         }
                     }
@@ -374,6 +418,7 @@ class IncomingNotificationMonitor(
         monitorJob?.cancel()
         monitorJob = null
         observedUid = null
+        callRingtoneController.stopRinging()
     }
 
     private data class ChatNotificationSnapshot(

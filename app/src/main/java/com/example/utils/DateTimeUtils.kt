@@ -18,6 +18,10 @@ object DateTimeUtils {
 
     fun formatChatListTime(timestamp: Timestamp?): String {
         val date = timestamp?.toDate() ?: return ""
+        return formatChatListTime(date)
+    }
+
+    fun formatChatListTime(date: Date): String {
         val cal = Calendar.getInstance()
         val msgCal = Calendar.getInstance().apply { time = date }
         return when {

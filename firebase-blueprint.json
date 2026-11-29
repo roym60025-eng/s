@@ -81,6 +81,7 @@
         "replyToSender": { "type": "string" },
         "forwarded": { "type": "boolean" },
         "deliveryStatus": { "type": "string", "enum": ["SENT", "DELIVERED", "READ"] },
+        "readBy": { "type": "array" },
         "reactions": { "type": "object" },
         "editedAt": { "type": "string", "format": "date-time" },
         "deletedAt": { "type": "string", "format": "date-time" },
@@ -128,6 +129,7 @@
         "replyToText": { "type": "string" },
         "replyToSender": { "type": "string" },
         "reactions": { "type": "object" },
+        "readBy": { "type": "array" },
         "editedAt": { "type": "string", "format": "date-time" },
         "deletedAt": { "type": "string", "format": "date-time" },
         "timestamp": { "type": "string", "format": "date-time", "description": "Server timestamp" },
@@ -173,11 +175,32 @@
         "answerSdp": { "type": "string" },
         "callerCandidates": { "type": "array" },
         "receiverCandidates": { "type": "array" },
+        "groupCall": { "type": "boolean" },
+        "groupId": { "type": "string" },
+        "groupName": { "type": "string" },
+        "activeParticipantIds": { "type": "array" },
         "startedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
         "endedAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
       },
       "required": ["callerId", "receiverId", "participantIds", "callType", "status", "startedAt", "updatedAt"]
+    },
+    "GroupCallSignal": {
+      "title": "GroupCallSignal",
+      "description": "Pairwise WebRTC mesh offer/answer/ICE signaling inside a group call.",
+      "type": "object",
+      "properties": {
+        "callId": { "type": "string" },
+        "participantIds": { "type": "array" },
+        "callerId": { "type": "string" },
+        "offerSdp": { "type": "string" },
+        "answerSdp": { "type": "string" },
+        "callerCandidates": { "type": "array" },
+        "receiverCandidates": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": ["callId", "participantIds", "callerId", "createdAt", "updatedAt"]
     },
     "SavedContact": {
       "title": "SavedContact",
@@ -248,7 +271,11 @@
     },
     "/calls/{callId}": {
       "schema": { "$ref": "#/entities/CallSession" },
-      "description": "WebRTC signaling sessions and call logs"
+      "description": "WebRTC signaling sessions and call logs (1-to-1 and group calls)"
+    },
+    "/calls/{callId}/signals/{pairId}": {
+      "schema": { "$ref": "#/entities/GroupCallSignal" },
+      "description": "Pairwise WebRTC mesh signaling documents for multi-party group calls"
     }
   }
 }

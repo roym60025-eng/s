@@ -1,9 +1,12 @@
 package com.example.security
 
 import android.util.Log
+import com.google.android.gms.tasks.Task
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -62,4 +65,34 @@ fun unwrapFirestoreError(error: Throwable): Throwable {
         .firstOrNull()
     if (firestoreError == null && error is CancellationException) throw error
     return firestoreError ?: error
+}
+
+/**
+ * Waits briefly for server confirmation when online, and completes immediately when offline or
+ * interrupted once Firestore has queued the mutation in local persistent cache.
+ */
+suspend fun awaitQueuedWrite(
+    task: Task<Void>,
+    operationType: OperationType,
+    path: String?,
+    isOnline: Boolean,
+    timeoutMs: Long = 850L
+): Result<Unit> {
+    task.addOnFailureListener { error ->
+        handleFirestoreError(error, operationType, path)
+    }
+    if (!isOnline) {
+        return Result.success(Unit)
+    }
+    return try {
+        withTimeoutOrNull(timeoutMs) {
+            task.await()
+        }
+        Result.success(Unit)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        handleFirestoreError(e, operationType, path)
+        Result.failure(e)
+    }
 }

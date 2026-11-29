@@ -1,6 +1,8 @@
 package com.example.messaging
 
 import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
@@ -45,11 +47,13 @@ import java.io.File
 @Composable
 fun CameraCaptureScreen(
     onCaptured: (Uri) -> Unit,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    initialLensFacing: Int = CameraSelector.LENS_FACING_BACK
 ) {
+    BackHandler(onBack = onClose)
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    var lensFacing by remember { mutableIntStateOf(CameraSelector.LENS_FACING_BACK) }
+    var lensFacing by remember(initialLensFacing) { mutableIntStateOf(initialLensFacing) }
     val imageCapture = remember { ImageCapture.Builder().build() }
     val previewView = remember {
         PreviewView(context).apply {
@@ -67,11 +71,28 @@ fun CameraCaptureScreen(
                 it.surfaceProvider = previewView.surfaceProvider
             }
             boundPreview = preview
-            val selector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
+            val preferredSelector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
+            val fallbackLens = if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
+                CameraSelector.LENS_FACING_BACK
+            } else {
+                CameraSelector.LENS_FACING_FRONT
+            }
+            val selector = when {
+                runCatching { provider.hasCamera(preferredSelector) }.getOrDefault(false) -> preferredSelector
+                runCatching {
+                    provider.hasCamera(CameraSelector.Builder().requireLensFacing(fallbackLens).build())
+                }.getOrDefault(false) -> CameraSelector.Builder().requireLensFacing(fallbackLens).build()
+                else -> CameraSelector.DEFAULT_BACK_CAMERA
+            }
             try {
                 provider.unbindAll()
                 provider.bindToLifecycle(lifecycleOwner, selector, preview, imageCapture)
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Toast.makeText(
+                    context,
+                    e.localizedMessage ?: "Camera preview unavailable.",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
         }, executor)
 
@@ -133,6 +154,11 @@ fun CameraCaptureScreen(
                         }
 
                         override fun onError(exception: ImageCaptureException) {
+                            Toast.makeText(
+                                context,
+                                exception.localizedMessage ?: "Could not capture photo.",
+                                Toast.LENGTH_SHORT
+                            ).show()
                             onClose()
                         }
                     }

@@ -11,7 +11,9 @@ import com.example.domain.model.GroupChat
 import com.example.domain.model.GroupMessage
 import com.example.domain.model.MessageType
 import com.example.domain.model.UiState
+import com.example.domain.model.UserPrivateSettings
 import com.example.domain.model.UserProfile
+import com.example.messaging.DeliveryStatusPolicy
 import com.example.security.unwrapFirestoreError
 import com.example.utils.VoicePlaybackState
 import com.example.utils.VoiceRecorderPlayer
@@ -21,9 +23,12 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 
 class GroupsViewModel(
@@ -44,10 +49,17 @@ class GroupsViewModel(
 
     val currentUser: StateFlow<UserProfile?> = authRepository.observeUserProfile(currentUserId)
         .catch { unwrapFirestoreError(it); emit(null) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), null)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    val privateSettings: StateFlow<UserPrivateSettings?> = authRepository.observePrivateSettings(currentUserId)
+        .catch { unwrapFirestoreError(it); emit(null) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     private val _uploadProgress = MutableStateFlow<Float?>(null)
     val uploadProgress: StateFlow<Float?> = _uploadProgress.asStateFlow()
+
+    private val _uploadingPreviewUri = MutableStateFlow<Uri?>(null)
+    val uploadingPreviewUri: StateFlow<Uri?> = _uploadingPreviewUri.asStateFlow()
 
     private val _uploadedGroupPhotoUrl = MutableStateFlow<String?>(null)
     val uploadedGroupPhotoUrl: StateFlow<String?> = _uploadedGroupPhotoUrl.asStateFlow()
@@ -115,7 +127,9 @@ class GroupsViewModel(
         text: String,
         replyTo: GroupMessage? = null
     ) {
-        val senderName = currentUser.value?.displayName ?: "Member"
+        val senderName = currentUser.value?.displayName?.takeIf { it.isNotBlank() }
+            ?: authRepository.currentUser()?.displayName?.takeIf { it.isNotBlank() }
+            ?: "Member"
         viewModelScope.launch {
             groupRepository.sendGroupMessage(
                 groupId = group.id,
@@ -124,31 +138,55 @@ class GroupsViewModel(
                 type = MessageType.TEXT,
                 text = text,
                 replyTo = replyTo
-            ).onFailure { _errorMessage.value = it.localizedMessage }
+            ).onFailure { _errorMessage.value = it.localizedMessage ?: "Failed to send message." }
         }
     }
 
-    fun sendGroupMedia(group: GroupChat, uri: Uri, type: MessageType) {
-        val senderName = currentUser.value?.displayName ?: "Member"
+    fun sendGroupMedia(
+        groupId: String,
+        groupSnapshot: GroupChat?,
+        uri: Uri,
+        type: MessageType,
+        caption: String = ""
+    ) {
+        _uploadProgress.value = 0.05f
+        _uploadingPreviewUri.value = if (type == MessageType.IMAGE) uri else null
         viewModelScope.launch {
-            storageRepository.uploadUri("group_media/${group.id}", uri).collect { prog ->
+            val targetGroup = groupSnapshot ?: withTimeoutOrNull(4_000L) {
+                groupRepository.observeGroup(groupId).filterNotNull().first()
+            }
+            if (targetGroup == null) {
+                _uploadProgress.value = null
+                _uploadingPreviewUri.value = null
+                _errorMessage.value = "Group details are still loading. Please try sending again."
+                return@launch
+            }
+            val senderName = currentUser.value?.displayName?.takeIf { it.isNotBlank() }
+                ?: authRepository.currentUser()?.displayName?.takeIf { it.isNotBlank() }
+                ?: "Member"
+
+            storageRepository.uploadUri("group_media/$groupId", uri).collect { prog ->
                 when (prog) {
                     is MediaUploadProgress.Uploading -> _uploadProgress.value = prog.fraction
                     is MediaUploadProgress.Completed -> {
                         _uploadProgress.value = null
+                        _uploadingPreviewUri.value = null
                         groupRepository.sendGroupMessage(
-                            groupId = group.id,
-                            memberIds = group.memberIds,
+                            groupId = targetGroup.id,
+                            memberIds = targetGroup.memberIds,
                             senderName = senderName,
                             type = type,
-                            text = "",
+                            text = caption,
                             mediaUrl = prog.downloadUrl,
                             mediaName = prog.fileName,
                             mediaSizeBytes = prog.sizeBytes
-                        )
+                        ).onFailure {
+                            _errorMessage.value = it.localizedMessage ?: "Failed to send photo to group."
+                        }
                     }
                     is MediaUploadProgress.Failed -> {
                         _uploadProgress.value = null
+                        _uploadingPreviewUri.value = null
                         _errorMessage.value = prog.message
                     }
                 }
@@ -243,7 +281,26 @@ class GroupsViewModel(
 
     fun toggleReaction(groupId: String, message: GroupMessage, emoji: String) {
         viewModelScope.launch {
-            groupRepository.toggleGroupReaction(groupId, message, emoji)
+            groupRepository.toggleGroupReaction(groupId, message, emoji).onFailure {
+                _errorMessage.value = it.localizedMessage ?: "Failed to update reaction."
+            }
+        }
+    }
+
+    fun markGroupMessagesAsRead(groupId: String, messages: List<GroupMessage>) {
+        val readReceiptsEnabled = privateSettings.value?.readReceiptsEnabled ?: true
+        val targetIds = DeliveryStatusPolicy.resolveGroupReadReceiptMessageIds(
+            messages = messages,
+            currentUserId = currentUserId,
+            readReceiptsEnabled = readReceiptsEnabled
+        )
+        if (targetIds.isEmpty()) return
+        viewModelScope.launch {
+            groupRepository.markGroupMessagesRead(
+                groupId = groupId,
+                messages = messages,
+                readReceiptsEnabled = readReceiptsEnabled
+            )
         }
     }
 

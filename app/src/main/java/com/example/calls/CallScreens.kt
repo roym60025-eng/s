@@ -89,7 +89,8 @@ fun CallHistoryTabContent(
     callsState: UiState<List<CallSession>>,
     usersMap: Map<String, UserProfile>,
     onStartVoiceCall: (UserProfile) -> Unit,
-    onStartVideoCall: (UserProfile) -> Unit
+    onStartVideoCall: (UserProfile) -> Unit,
+    onStartOrJoinGroupCall: ((groupId: String, callType: CallType) -> Unit)? = null
 ) {
     when (callsState) {
         is UiState.Loading -> LoadingStateBox("Loading call history...")
@@ -98,7 +99,7 @@ fun CallHistoryTabContent(
             if (callsState.data.isEmpty()) {
                 EmptyIllustrationState(
                     title = "No calls yet",
-                    subtitle = "Start a crystal-clear WebRTC voice or video call from any chat or contact."
+                    subtitle = "Start a crystal-clear WebRTC voice or video call from any chat or group."
                 )
             } else {
                 LazyColumn(
@@ -107,16 +108,29 @@ fun CallHistoryTabContent(
                 ) {
                     items(callsState.data, key = { it.id }) { call ->
                         val isOutgoing = call.callerId == currentUserId
+                        val isGroupCall = call.groupCall
                         val peerId = if (isOutgoing) call.receiverId else call.callerId
-                        val peerProfile = usersMap[peerId]
-                        val peerName = peerProfile?.displayName
-                            ?: (if (isOutgoing) call.receiverName else call.callerName)
-                            ?: "Contact"
-                        val peerPhoto = peerProfile?.photoUrl
-                            ?: if (isOutgoing) call.receiverPhotoUrl else call.callerPhotoUrl
+                        val peerProfile = if (isGroupCall) null else usersMap[peerId]
+                        val displayName = if (isGroupCall) {
+                            call.groupName ?: call.receiverName ?: "Group Call"
+                        } else {
+                            peerProfile?.displayName
+                                ?: (if (isOutgoing) call.receiverName else call.callerName)
+                                ?: "Contact"
+                        }
+                        val displayPhoto = if (isGroupCall) {
+                            call.receiverPhotoUrl
+                        } else {
+                            peerProfile?.photoUrl
+                                ?: if (isOutgoing) call.receiverPhotoUrl else call.callerPhotoUrl
+                        }
 
                         val isMissedOrRejected = call.statusEnum == CallStatus.MISSED || call.statusEnum == CallStatus.REJECTED
                         val statusLabel = when {
+                            isGroupCall && (call.statusEnum == CallStatus.RINGING || call.statusEnum == CallStatus.ACCEPTED) ->
+                                "Live group ${call.typeEnum.name.lowercase()} call · Tap to join"
+                            isGroupCall ->
+                                "Group ${call.typeEnum.name.lowercase()} call · ${call.participantIds.size} members"
                             isMissedOrRejected -> "Missed call"
                             isOutgoing -> "Outgoing call"
                             else -> "Incoming call"
@@ -135,11 +149,11 @@ fun CallHistoryTabContent(
                                 .padding(horizontal = 16.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            UserAvatar(peerName, peerPhoto, size = 52.dp)
+                            UserAvatar(displayName, displayPhoto, size = 52.dp)
                             Spacer(modifier = Modifier.width(14.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = peerName,
+                                    text = displayName,
                                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
                                 )
                                 Spacer(modifier = Modifier.height(2.dp))
@@ -159,7 +173,18 @@ fun CallHistoryTabContent(
                                 color = if (isOutgoing || isMissedOrRejected) MaterialTheme.colorScheme.onSurfaceVariant else accent,
                                 modifier = Modifier.padding(end = 6.dp)
                             )
-                            if (peerProfile != null) {
+                            val targetGroupId = call.groupId
+                            if (isGroupCall && !targetGroupId.isNullOrBlank() && onStartOrJoinGroupCall != null) {
+                                IconButton(
+                                    onClick = { onStartOrJoinGroupCall(targetGroupId, call.typeEnum) }
+                                ) {
+                                    Icon(
+                                        imageVector = if (call.typeEnum == CallType.VIDEO) Icons.Default.Videocam else Icons.Default.Call,
+                                        contentDescription = "Group call",
+                                        tint = accent
+                                    )
+                                }
+                            } else if (peerProfile != null) {
                                 IconButton(
                                     onClick = {
                                         if (call.typeEnum == CallType.VIDEO) onStartVideoCall(peerProfile)
@@ -229,11 +254,12 @@ fun ActiveCallScreen(
     fun closeScreenSafely(endRemoteCall: Boolean) {
         if (isClosing) return
         isClosing = true
+        viewModel.stopIncomingRingtone(callId)
         viewModel.detachRenderers(localRenderer, remoteRenderer)
         localRenderer = null
         remoteRenderer = null
         if (endRemoteCall) {
-            viewModel.endCall(callId)
+            viewModel.endCall(callId, isGroupCall = session?.groupCall == true)
         } else {
             viewModel.closeLocalSession()
         }
@@ -245,6 +271,11 @@ fun ActiveCallScreen(
         if (s.statusEnum == CallStatus.ENDED || s.statusEnum == CallStatus.REJECTED || s.statusEnum == CallStatus.MISSED) {
             closeScreenSafely(endRemoteCall = false)
         } else if (!isClosing) {
+            if (!s.groupCall && s.callerId != viewModel.currentUserId && s.statusEnum == CallStatus.RINGING) {
+                viewModel.startIncomingRingtone(s.id)
+            } else if (s.statusEnum == CallStatus.ACCEPTED) {
+                viewModel.stopIncomingRingtone(s.id)
+            }
             viewModel.startWebRtcIfReady(s, hasPermissions, hasCameraPermission)
         }
     }
@@ -261,12 +292,31 @@ fun ActiveCallScreen(
 
     DisposableEffect(Unit) {
         onDispose {
+            viewModel.stopIncomingRingtone(callId)
             viewModel.detachRenderers(localRenderer, remoteRenderer)
             viewModel.closeLocalSession()
         }
     }
 
     val current = session
+    if (current?.groupCall == true && !isClosing) {
+        BackHandler {
+            closeScreenSafely(endRemoteCall = true)
+        }
+        GroupActiveCallContent(
+            session = current,
+            viewModel = viewModel,
+            hasAudioPermission = hasPermissions,
+            hasCameraPermission = hasCameraPermission,
+            onLeaveOrClose = {
+                val isJoined = viewModel.currentUserId in current.activeParticipantIds ||
+                    current.callerId == viewModel.currentUserId
+                closeScreenSafely(endRemoteCall = isJoined)
+            }
+        )
+        return
+    }
+
     val isCaller = current?.callerId == viewModel.currentUserId
     val peerName = if (isCaller) current.receiverName else current?.callerName
     val peerPhoto = if (isCaller) current.receiverPhotoUrl else current?.callerPhotoUrl
@@ -528,6 +578,18 @@ fun IncomingCallBanner(
     onAccept: () -> Unit,
     onDecline: () -> Unit
 ) {
+    val displayTitle = if (call.groupCall) {
+        "${call.groupName ?: "Group"} · ${call.callerName ?: "Member"}"
+    } else {
+        call.callerName ?: "Incoming call"
+    }
+    val displayPhoto = if (call.groupCall) call.receiverPhotoUrl ?: call.callerPhotoUrl else call.callerPhotoUrl
+    val subtitle = if (call.groupCall) {
+        "Incoming group ${call.typeEnum.name.lowercase()} call"
+    } else {
+        "Incoming ${call.typeEnum.name.lowercase()} call"
+    }
+
     Surface(
         shape = RoundedCornerShape(22.dp),
         tonalElevation = 8.dp,
@@ -536,17 +598,18 @@ fun IncomingCallBanner(
             .fillMaxWidth()
             .windowInsetsPadding(WindowInsets.safeDrawing)
             .padding(horizontal = 14.dp, vertical = 10.dp)
+            .testTag("incoming_call_banner")
     ) {
         Row(
             modifier = Modifier.padding(14.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            UserAvatar(call.callerName ?: "Caller", call.callerPhotoUrl, size = 46.dp)
+            UserAvatar(displayTitle, displayPhoto, size = 46.dp)
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text(call.callerName ?: "Incoming call", style = MaterialTheme.typography.titleMedium)
+                Text(displayTitle, style = MaterialTheme.typography.titleMedium, maxLines = 1)
                 Text(
-                    text = "Incoming ${call.typeEnum.name.lowercase()} call",
+                    text = subtitle,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onPrimaryContainer
                 )
@@ -562,7 +625,11 @@ fun IncomingCallBanner(
                 onClick = onAccept,
                 modifier = Modifier.size(42.dp).clip(CircleShape).background(OnlineEmerald)
             ) {
-                Icon(Icons.Default.Call, contentDescription = "Accept", tint = Color.White)
+                Icon(
+                    if (call.typeEnum == CallType.VIDEO) Icons.Default.Videocam else Icons.Default.Call,
+                    contentDescription = "Accept",
+                    tint = Color.White
+                )
             }
         }
     }

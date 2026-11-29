@@ -42,14 +42,13 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PersonAdd
-import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.outlined.Call
-import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -97,11 +96,13 @@ import com.example.domain.model.GroupChat
 import com.example.domain.model.SavedContact
 import com.example.domain.model.UiState
 import com.example.domain.model.UserProfile
+import com.example.presentation.components.AnimatedTypingDots
 import com.example.presentation.components.BrandLogoMark
 import com.example.presentation.components.DeliveryTickIcon
 import com.example.presentation.components.EmptyIllustrationState
 import com.example.presentation.components.ErrorBannerCard
 import com.example.presentation.components.LoadingStateBox
+import com.example.presentation.components.ShareAppApkDialog
 import com.example.presentation.components.UserAvatar
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -153,7 +154,6 @@ fun HomeScreen(
     onOpenSettings: () -> Unit,
     onStartVoiceCall: (UserProfile) -> Unit,
     onStartVideoCall: (UserProfile) -> Unit,
-    photosTabContent: @Composable (String) -> Unit,
     callsTabContent: @Composable (UiState<List<com.example.domain.model.CallSession>>, Map<String, UserProfile>) -> Unit
 ) {
     val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
@@ -163,12 +163,15 @@ fun HomeScreen(
     val usersMap by viewModel.usersMap.collectAsStateWithLifecycle()
     val savedContacts by viewModel.savedContacts.collectAsStateWithLifecycle()
     val chatsState by viewModel.chatsState.collectAsStateWithLifecycle()
+    val lastMessageStatuses by viewModel.lastMessageStatuses.collectAsStateWithLifecycle()
     val groupsState by viewModel.groupsState.collectAsStateWithLifecycle()
     val callsState by viewModel.callHistoryState.collectAsStateWithLifecycle()
     val messageSearchMatches by viewModel.messageSearchMatches.collectAsStateWithLifecycle()
+    val phoneLookupState by viewModel.phoneLookupState.collectAsStateWithLifecycle()
 
     var showNewChatSheet by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
+    var showShareApkDialog by remember { mutableStateOf(false) }
     var chatFilter by remember { mutableStateOf(ChatListFilter.ALL) }
 
     val palette = AppThemeTokens.current
@@ -222,7 +225,6 @@ fun HomeScreen(
                                 Text(
                                     text = when (selectedTab) {
                                         HomeTab.CHATS -> stringResource(R.string.brand_title_upper)
-                                        HomeTab.PHOTOS -> stringResource(R.string.google_photos_title)
                                         HomeTab.CALLS -> stringResource(R.string.tab_calls)
                                     },
                                     style = MaterialTheme.typography.titleLarge.copy(
@@ -242,6 +244,17 @@ fun HomeScreen(
                                     Icon(
                                         imageVector = if (isSearchActive) Icons.Default.Close else Icons.Default.Search,
                                         contentDescription = "Search",
+                                        tint = Color.White
+                                    )
+                                }
+
+                                IconButton(
+                                    onClick = { showShareApkDialog = true },
+                                    modifier = Modifier.testTag("home_share_apk_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Share,
+                                        contentDescription = "Share App APK",
                                         tint = Color.White
                                     )
                                 }
@@ -305,6 +318,15 @@ fun HomeScreen(
                                             }
                                         )
                                         DropdownMenuItem(
+                                            text = { Text("Share App APK") },
+                                            leadingIcon = { Icon(Icons.Default.Share, null) },
+                                            onClick = {
+                                                showOverflowMenu = false
+                                                showShareApkDialog = true
+                                            },
+                                            modifier = Modifier.testTag("menu_share_apk")
+                                        )
+                                        DropdownMenuItem(
                                             text = { Text("Themes & Settings") },
                                             leadingIcon = { Icon(Icons.Default.Palette, null) },
                                             onClick = {
@@ -349,7 +371,7 @@ fun HomeScreen(
                                 )
                             }
 
-                            // Top sub-tabs bar ("Chats | Photos | Calls")
+                            // Top sub-tabs bar ("Chats | Calls")
                             if (selectedTab == HomeTab.CHATS && !useRail) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth()
@@ -432,8 +454,6 @@ fun HomeScreen(
                             Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = "Start new chat")
                         }
 
-                        HomeTab.PHOTOS -> {}
-
                         HomeTab.CALLS -> FloatingActionButton(
                             onClick = { showNewChatSheet = true },
                             shape = CircleShape,
@@ -462,24 +482,29 @@ fun HomeScreen(
                                 currentUserId = viewModel.currentUserId,
                                 blockedIds = privateSettings?.blockedUserIds.orEmpty(),
                                 chatsState = chatsState,
+                                lastMessageStatuses = lastMessageStatuses,
                                 groupsState = groupsState,
                                 usersMap = usersMap,
                                 savedContacts = savedContacts,
                                 searchQuery = searchQuery,
                                 isHeaderSearchActive = isSearchActive,
                                 messageSearchMatches = messageSearchMatches,
+                                phoneLookupState = phoneLookupState,
                                 filter = chatFilter,
                                 onSearchQueryChanged = viewModel::onSearchQueryChanged,
                                 onClearSearch = viewModel::clearSearch,
                                 onFilterChange = { chatFilter = it },
                                 onOpenChat = onOpenChat,
+                                onOpenFoundUserChat = { user, formatted ->
+                                    viewModel.savePhoneContactAndOpenChat(user, formatted, onOpenChat)
+                                },
+                                onOpenAddByNumber = { onOpenAddContact(AddContactTab.PHONE) },
                                 onOpenGroup = onOpenGroup,
                                 onNewChat = { showNewChatSheet = true },
+                                onShareApk = { showShareApkDialog = true },
                                 onTogglePin = viewModel::togglePin,
                                 onToggleMute = viewModel::toggleMute
                             )
-
-                            HomeTab.PHOTOS -> photosTabContent(searchQuery)
 
                             HomeTab.CALLS -> callsTabContent(callsState, usersMap)
                         }
@@ -496,32 +521,57 @@ fun HomeScreen(
             savedContacts = savedContacts,
             users = usersMap.values.filter { it.uid != viewModel.currentUserId },
             usersMap = usersMap,
-            onDismiss = { showNewChatSheet = false },
+            phoneLookupState = phoneLookupState,
+            onPhoneQueryChanged = viewModel::onPhoneLookupQueryChanged,
+            onDismiss = {
+                showNewChatSheet = false
+                viewModel.onPhoneLookupQueryChanged(searchQuery)
+            },
             onAddByNumber = {
                 showNewChatSheet = false
+                viewModel.onPhoneLookupQueryChanged(searchQuery)
                 onOpenAddContact(AddContactTab.PHONE)
             },
             onScanQr = {
                 showNewChatSheet = false
+                viewModel.onPhoneLookupQueryChanged(searchQuery)
                 onOpenAddContact(AddContactTab.QR_SCAN)
             },
             onCreateGroup = {
                 showNewChatSheet = false
+                viewModel.onPhoneLookupQueryChanged(searchQuery)
                 onCreateGroup()
+            },
+            onShareApk = {
+                showNewChatSheet = false
+                viewModel.onPhoneLookupQueryChanged(searchQuery)
+                showShareApkDialog = true
             },
             onSelectUid = { targetUid ->
                 showNewChatSheet = false
+                viewModel.onPhoneLookupQueryChanged(searchQuery)
                 viewModel.startDirectChat(targetUid, onOpenChat)
+            },
+            onSelectPhoneFoundUser = { user, formatted ->
+                showNewChatSheet = false
+                viewModel.onPhoneLookupQueryChanged(searchQuery)
+                viewModel.savePhoneContactAndOpenChat(user, formatted, onOpenChat)
             },
             onVoiceCall = { user ->
                 showNewChatSheet = false
+                viewModel.onPhoneLookupQueryChanged(searchQuery)
                 onStartVoiceCall(user)
             },
             onVideoCall = { user ->
                 showNewChatSheet = false
+                viewModel.onPhoneLookupQueryChanged(searchQuery)
                 onStartVideoCall(user)
             }
         )
+    }
+
+    if (showShareApkDialog) {
+        ShareAppApkDialog(onDismiss = { showShareApkDialog = false })
     }
 }
 
@@ -530,19 +580,24 @@ private fun ChatsHomeContent(
     currentUserId: String,
     blockedIds: List<String>,
     chatsState: UiState<List<ChatRoom>>,
+    lastMessageStatuses: Map<String, DeliveryStatus>,
     groupsState: UiState<List<GroupChat>>,
     usersMap: Map<String, UserProfile>,
     savedContacts: List<SavedContact>,
     searchQuery: String,
     isHeaderSearchActive: Boolean,
     messageSearchMatches: MessageSearchMatches,
+    phoneLookupState: PhoneLookupUiState,
     filter: ChatListFilter,
     onSearchQueryChanged: (String) -> Unit,
     onClearSearch: () -> Unit,
     onFilterChange: (ChatListFilter) -> Unit,
     onOpenChat: (String) -> Unit,
+    onOpenFoundUserChat: (UserProfile, String) -> Unit,
+    onOpenAddByNumber: () -> Unit,
     onOpenGroup: (String) -> Unit,
     onNewChat: () -> Unit,
+    onShareApk: () -> Unit,
     onTogglePin: (String, Boolean) -> Unit,
     onToggleMute: (String, Boolean) -> Unit
 ) {
@@ -706,30 +761,46 @@ private fun ChatsHomeContent(
                         }
                     }
 
+                    if (searchQuery.isNotBlank() && phoneLookupState !is PhoneLookupUiState.Idle) {
+                        item(key = "chat_phone_lookup_result") {
+                            PhoneLookupResultCard(
+                                state = phoneLookupState,
+                                blockedIds = blockedIds,
+                                onOpenFoundChat = onOpenFoundUserChat,
+                                onTryFullPhoneSearch = onOpenAddByNumber,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+
                     if (feedItems.isEmpty()) {
                         item(key = "chat_empty_state") {
                             if (searchQuery.isNotBlank()) {
-                                EmptyIllustrationState(
-                                    drawableRes = R.drawable.img_empty_chats,
-                                    title = "No conversations match \"${searchQuery.trim()}\"",
-                                    subtitle = if (messageSearchMatches.isSearching) {
-                                        "Searching through your message history..."
-                                    } else {
-                                        "Try searching by contact name, phone number, group name, or message content."
-                                    },
-                                    actionLabel = "Clear Search",
-                                    onAction = {
-                                        onClearSearch()
-                                        focusManager.clearFocus()
-                                    }
-                                )
+                                if (phoneLookupState is PhoneLookupUiState.Idle) {
+                                    EmptyIllustrationState(
+                                        drawableRes = R.drawable.img_empty_chats,
+                                        title = "No conversations match \"${searchQuery.trim()}\"",
+                                        subtitle = if (messageSearchMatches.isSearching) {
+                                            "Searching through your message history..."
+                                        } else {
+                                            "Try searching by contact name, phone number, group name, or message content."
+                                        },
+                                        actionLabel = "Clear Search",
+                                        onAction = {
+                                            onClearSearch()
+                                            focusManager.clearFocus()
+                                        }
+                                    )
+                                }
                             } else {
                                 EmptyIllustrationState(
                                     drawableRes = R.drawable.img_empty_chats,
                                     title = stringResource(R.string.empty_chats_title),
                                     subtitle = stringResource(R.string.empty_chats_subtitle),
                                     actionLabel = "Start a Chat",
-                                    onAction = onNewChat
+                                    onAction = onNewChat,
+                                    secondaryActionLabel = "Share App APK",
+                                    onSecondaryAction = onShareApk
                                 )
                             }
                         }
@@ -755,6 +826,7 @@ private fun ChatsHomeContent(
                                         room = room,
                                         peer = peer,
                                         savedContact = savedContactsMap[peerId],
+                                        lastMessageStatus = lastMessageStatuses[room.id],
                                         searchQuery = searchQuery,
                                         matchedMessage = messageSearchMatches.chatMatches[room.id],
                                         isPinned = isPinned,
@@ -892,6 +964,7 @@ private fun ChatRoomRow(
     room: ChatRoom,
     peer: UserProfile?,
     savedContact: SavedContact? = null,
+    lastMessageStatus: DeliveryStatus? = null,
     searchQuery: String = "",
     matchedMessage: ChatMessage? = null,
     isPinned: Boolean,
@@ -975,12 +1048,21 @@ private fun ChatRoomRow(
                             tint = palette.accentColor,
                             modifier = Modifier.size(14.dp).padding(end = 4.dp)
                         )
-                    } else if (room.lastMessageSenderId == currentUserId && !isPeerTyping) {
-                        DeliveryTickIcon(status = DeliveryStatus.READ)
+                    } else if (isPeerTyping) {
+                        AnimatedTypingDots(
+                            color = palette.accentColor,
+                            dotSize = 4.dp,
+                            spacing = 2.5.dp
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                    } else if (room.lastMessageSenderId == currentUserId) {
+                        val resolvedStatus = lastMessageStatus
+                            ?: if (room.unreadFor(room.peerId(currentUserId)) == 0) DeliveryStatus.READ else DeliveryStatus.SENT
+                        DeliveryTickIcon(status = resolvedStatus)
                         Spacer(modifier = Modifier.width(4.dp))
                     }
                     val previewText = when {
-                        isPeerTyping -> "typing..."
+                        isPeerTyping -> stringResource(R.string.chat_typing_label)
                         useDeepMatch -> "Match: ${matchedMessage!!.text}"
                         phoneMatches && !lastMsgMatches -> "${savedContact?.phoneNumber.orEmpty()} • ${room.lastMessage.ifBlank { "Tap to say hello" }}"
                         room.lastMessage.isNotBlank() -> room.lastMessage
@@ -992,7 +1074,11 @@ private fun ChatRoomRow(
                         } else {
                             highlightSearchMatch(previewText, trimmedQuery, palette.accentColor)
                         },
-                        style = MaterialTheme.typography.bodyMedium,
+                        style = if (isPeerTyping) {
+                            MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium)
+                        } else {
+                            MaterialTheme.typography.bodyMedium
+                        },
                         color = if (isPeerTyping) palette.accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -1061,6 +1147,144 @@ private fun highlightSearchMatch(
     }
 }
 
+@Composable
+private fun PhoneLookupResultCard(
+    state: PhoneLookupUiState,
+    blockedIds: List<String>,
+    onOpenFoundChat: (UserProfile, String) -> Unit,
+    onTryFullPhoneSearch: () -> Unit,
+    onVoiceCall: ((UserProfile) -> Unit)? = null,
+    modifier: Modifier = Modifier
+) {
+    val palette = AppThemeTokens.current
+    when (state) {
+        is PhoneLookupUiState.Idle -> Unit
+        is PhoneLookupUiState.Searching -> {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                modifier = modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = palette.accentColor
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Text(
+                        text = "Searching ${state.formattedPhone}...",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+        is PhoneLookupUiState.Found -> {
+            if (state.user.uid in blockedIds) return
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = palette.accentColor.copy(alpha = 0.12f),
+                modifier = modifier
+                    .fillMaxWidth()
+                    .clickable { onOpenFoundChat(state.user, state.formattedPhone) }
+                    .testTag("phone_lookup_found_card")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    UserAvatar(
+                        name = state.user.displayName,
+                        photoUrl = state.user.photoUrl,
+                        size = 46.dp,
+                        isOnline = state.user.online
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = state.user.displayName,
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${state.formattedPhone} · Tap to message",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.buttonColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (onVoiceCall != null) {
+                        IconButton(onClick = { onVoiceCall(state.user) }) {
+                            Icon(Icons.Outlined.Call, contentDescription = "Voice call")
+                        }
+                    }
+                    IconButton(onClick = { onOpenFoundChat(state.user, state.formattedPhone) }) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Chat,
+                            contentDescription = "Open chat",
+                            tint = palette.buttonColor
+                        )
+                    }
+                }
+            }
+        }
+        is PhoneLookupUiState.NotFound -> {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                modifier = modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "No user registered with ${state.formattedPhone}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = "Different country code? Try full lookup.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
+                        )
+                    }
+                    TextButton(onClick = onTryFullPhoneSearch) {
+                        Text("Pick Country", color = palette.buttonColor)
+                    }
+                }
+            }
+        }
+        is PhoneLookupUiState.OwnNumber -> {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                modifier = modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "That phone number belongs to your own account.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(12.dp)
+                )
+            }
+        }
+        is PhoneLookupUiState.Error -> {
+            ErrorBannerCard(
+                message = state.message,
+                modifier = modifier.fillMaxWidth()
+            )
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun NewChatUserDiscoverySheet(
@@ -1069,22 +1293,29 @@ private fun NewChatUserDiscoverySheet(
     savedContacts: List<SavedContact>,
     users: List<UserProfile>,
     usersMap: Map<String, UserProfile>,
+    phoneLookupState: PhoneLookupUiState,
+    onPhoneQueryChanged: (String) -> Unit,
     onDismiss: () -> Unit,
     onAddByNumber: () -> Unit,
     onScanQr: () -> Unit,
     onCreateGroup: () -> Unit,
+    onShareApk: () -> Unit,
     onSelectUid: (String) -> Unit,
+    onSelectPhoneFoundUser: (UserProfile, String) -> Unit,
     onVoiceCall: (UserProfile) -> Unit,
     onVideoCall: (UserProfile) -> Unit
 ) {
     var filter by remember { mutableStateOf("") }
-    val filteredSaved = remember(savedContacts, blockedIds, filter) {
+    val qDigits = remember(filter) { filter.filter { it.isDigit() }.trimStart('0') }
+    val filteredSaved = remember(savedContacts, blockedIds, filter, qDigits) {
         savedContacts.filter { c ->
+            val phoneDigits = c.phoneNumber?.filter { it.isDigit() }?.trimStart('0').orEmpty()
             c.contactUid != currentUserId &&
                 c.contactUid !in blockedIds &&
                 (filter.isBlank() ||
                     c.displayName.contains(filter, ignoreCase = true) ||
                     (c.phoneNumber?.contains(filter, ignoreCase = true) == true) ||
+                    (qDigits.length >= 3 && phoneDigits.contains(qDigits)) ||
                     c.about.contains(filter, ignoreCase = true))
         }
     }
@@ -1107,7 +1338,7 @@ private fun NewChatUserDiscoverySheet(
             Text("Start a Conversation", style = MaterialTheme.typography.titleLarge)
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "Create a group, add a contact by number, scan QR, or pick someone below",
+                text = "Find anyone using the app, add by number or QR, or share the latest APK to invite friends",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -1149,24 +1380,68 @@ private fun NewChatUserDiscoverySheet(
                 }
             }
 
+            Spacer(modifier = Modifier.height(8.dp))
+            FilledTonalButton(
+                onClick = onShareApk,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("sheet_share_apk_button"),
+                shape = RoundedCornerShape(14.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+            ) {
+                Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "Invite Friends · Share Latest App APK",
+                    style = MaterialTheme.typography.labelLarge
+                )
+            }
+
             Spacer(modifier = Modifier.height(12.dp))
             OutlinedTextField(
                 value = filter,
-                onValueChange = { filter = it },
+                onValueChange = {
+                    filter = it
+                    onPhoneQueryChanged(it)
+                },
                 placeholder = { Text("Search name or phone number...") },
                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                trailingIcon = {
+                    if (filter.isNotEmpty()) {
+                        IconButton(onClick = {
+                            filter = ""
+                            onPhoneQueryChanged("")
+                        }) {
+                            Icon(Icons.Default.Close, contentDescription = "Clear")
+                        }
+                    }
+                },
                 singleLine = true,
                 shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier.fillMaxWidth().testTag("sheet_discovery_search_input")
             )
             Spacer(modifier = Modifier.height(12.dp))
-            if (filteredSaved.isEmpty() && filteredUsers.isEmpty()) {
-                EmptyIllustrationState(
-                    title = "No contacts found",
-                    subtitle = "Tap Add Number or Scan QR above to add a friend."
+
+            if (phoneLookupState !is PhoneLookupUiState.Idle) {
+                PhoneLookupResultCard(
+                    state = phoneLookupState,
+                    blockedIds = blockedIds,
+                    onOpenFoundChat = onSelectPhoneFoundUser,
+                    onTryFullPhoneSearch = onAddByNumber,
+                    onVoiceCall = onVoiceCall,
+                    modifier = Modifier.padding(bottom = 8.dp)
                 )
+            }
+
+            if (filteredSaved.isEmpty() && filteredUsers.isEmpty()) {
+                if (phoneLookupState is PhoneLookupUiState.Idle) {
+                    EmptyIllustrationState(
+                        title = "No contacts found",
+                        subtitle = "Tap Add Number or Scan QR above to add a friend."
+                    )
+                }
             } else {
-                LazyColumn(modifier = Modifier.height(340.dp)) {
+                LazyColumn(modifier = Modifier.height(320.dp)) {
                     if (filteredSaved.isNotEmpty()) {
                         item(key = "header_saved") {
                             Text(
@@ -1269,7 +1544,6 @@ private fun NewChatUserDiscoverySheet(
 private fun TabIcon(tab: HomeTab, selected: Boolean) {
     val icon = when (tab) {
         HomeTab.CHATS -> if (selected) Icons.AutoMirrored.Filled.Chat else Icons.AutoMirrored.Outlined.Chat
-        HomeTab.PHOTOS -> if (selected) Icons.Filled.PhotoLibrary else Icons.Outlined.PhotoLibrary
         HomeTab.CALLS -> if (selected) Icons.Filled.Call else Icons.Outlined.Call
     }
     Icon(icon, contentDescription = tabLabel(tab))
@@ -1278,6 +1552,5 @@ private fun TabIcon(tab: HomeTab, selected: Boolean) {
 @Composable
 private fun tabLabel(tab: HomeTab): String = when (tab) {
     HomeTab.CHATS -> stringResource(R.string.tab_chats)
-    HomeTab.PHOTOS -> stringResource(R.string.tab_photos)
     HomeTab.CALLS -> stringResource(R.string.tab_calls)
 }

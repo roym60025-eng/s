@@ -1,8 +1,5 @@
 package com.example.settings
 
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -45,6 +42,7 @@ import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -92,14 +90,23 @@ import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.ui.text.input.KeyboardType
+import com.example.authentication.CountryCodePickerSheet
 import com.example.domain.model.AppThemeStyle
 import com.example.domain.model.ThemeMode
 import com.example.presentation.components.EmptyIllustrationState
 import com.example.presentation.components.ErrorBannerCard
+import com.example.presentation.components.ShareAppApkDialog
 import com.example.presentation.components.UserAvatar
 import com.example.profile.ProfileSettingsViewModel
+import com.example.profile.rememberProfilePhotoFlowController
+import com.example.security.InputValidator
 import com.example.ui.theme.AppThemeTokens
 import com.example.ui.theme.themePaletteFor
+import com.example.utils.AppShareHelper
+import com.example.utils.CountryCodes
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -118,15 +125,23 @@ fun ProfileScreen(
     val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
     val appThemeStyle by viewModel.appThemeStyle.collectAsStateWithLifecycle()
     val uploadProgress by viewModel.uploadProgress.collectAsStateWithLifecycle()
+    val pendingAvatarUri by viewModel.pendingAvatarUri.collectAsStateWithLifecycle()
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
     val isErrorStatus by viewModel.isErrorStatus.collectAsStateWithLifecycle()
 
     var showMenu by remember { mutableStateOf(false) }
     var showThemeSheet by remember { mutableStateOf(false) }
+    var showShareApkDialog by remember { mutableStateOf(false) }
+    val apkInfo = remember(context) { AppShareHelper.getInstalledApkInfo(context) }
 
-    val photoPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickVisualMedia()
-    ) { uri -> if (uri != null) viewModel.uploadNewAvatar(uri) }
+    val activePhotoModel: Any? = pendingAvatarUri ?: profile?.photoUrl?.takeIf { it.isNotBlank() }
+    val photoController = rememberProfilePhotoFlowController(
+        hasExistingPhoto = activePhotoModel != null,
+        photoModel = activePhotoModel,
+        displayName = profile?.displayName ?: "Member",
+        onPhotoReady = viewModel::uploadNewAvatar,
+        onRemovePhoto = viewModel::removeProfilePhoto
+    )
 
     val palette = AppThemeTokens.current
     val headerColor = palette.headerColor
@@ -186,6 +201,10 @@ fun ProfileScreen(
                                 onClick = { showMenu = false; onEditProfile() }
                             )
                             DropdownMenuItem(
+                                text = { Text("Share App APK") },
+                                onClick = { showMenu = false; showShareApkDialog = true }
+                            )
+                            DropdownMenuItem(
                                 text = { Text("Settings") },
                                 onClick = { showMenu = false; onOpenSettings() }
                             )
@@ -203,7 +222,7 @@ fun ProfileScreen(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .clickable(enabled = uploadProgress == null) {
-                            photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                            photoController.openPhotoViewerOrOptions()
                         }
                         .testTag("profile_avatar_container")
                 ) {
@@ -217,27 +236,28 @@ fun ProfileScreen(
                         UserAvatar(
                             name = profile?.displayName ?: "Member",
                             photoUrl = profile?.photoUrl,
+                            localPreviewUri = pendingAvatarUri,
                             size = 126.dp,
                             isOnline = false
                         )
                     }
                     Box(
                         modifier = Modifier
-                            .size(38.dp)
+                            .size(44.dp)
                             .clip(CircleShape)
-                            .background(Color(0xFF1F2C34))
+                            .background(palette.buttonColor)
                             .border(2.dp, MaterialTheme.colorScheme.background, CircleShape)
                             .clickable(enabled = uploadProgress == null) {
-                                photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                photoController.openPhotoOptions()
                             }
                             .testTag("change_profile_photo_button"),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             imageVector = Icons.Default.PhotoCamera,
-                            contentDescription = "Change avatar",
+                            contentDescription = "Change profile photo",
                             tint = Color.White,
-                            modifier = Modifier.size(19.dp)
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                 }
@@ -361,6 +381,14 @@ fun ProfileScreen(
                 modifier = Modifier.testTag("profile_add_contact_button")
             )
             ProfileMenuRow(
+                icon = Icons.Default.Share,
+                title = "Share App APK",
+                trailingText = "v${apkInfo.versionName} • ${apkInfo.formattedSize}",
+                trailingColorBadge = palette.accentColor,
+                onClick = { showShareApkDialog = true },
+                modifier = Modifier.testTag("profile_share_apk_button")
+            )
+            ProfileMenuRow(
                 icon = Icons.Default.Notifications,
                 title = "Notifications",
                 onClick = onOpenSettings,
@@ -431,6 +459,10 @@ fun ProfileScreen(
             }
         }
     }
+
+    if (showShareApkDialog) {
+        ShareAppApkDialog(onDismiss = { showShareApkDialog = false })
+    }
 }
 
 @Composable
@@ -494,19 +526,42 @@ fun EditProfileScreen(
     val profile by viewModel.userProfile.collectAsStateWithLifecycle()
     val settings by viewModel.privateSettings.collectAsStateWithLifecycle()
     val uploadProgress by viewModel.uploadProgress.collectAsStateWithLifecycle()
+    val pendingAvatarUri by viewModel.pendingAvatarUri.collectAsStateWithLifecycle()
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
     val isErrorStatus by viewModel.isErrorStatus.collectAsStateWithLifecycle()
 
     var name by remember(profile) { mutableStateOf(profile?.displayName.orEmpty()) }
     var about by remember(profile) { mutableStateOf(profile?.about.orEmpty()) }
-    var phone by remember(settings) { mutableStateOf(settings?.phoneNumber.orEmpty()) }
+    val initialCountry = remember(settings) {
+        val raw = settings?.phoneNumber.orEmpty()
+        InputValidator.matchCountryForPhone(raw)
+            ?: CountryCodes.all.firstOrNull { it.dialCode == settings?.countryCode }
+            ?: CountryCodes.all.first()
+    }
+    var selectedCountry by remember(settings) { mutableStateOf(initialCountry) }
+    var phone by remember(settings) {
+        val raw = settings?.phoneNumber.orEmpty().trim()
+        val dial = initialCountry.dialCode
+        val local = if (raw.startsWith(dial)) {
+            raw.removePrefix(dial).filter { it.isDigit() }
+        } else {
+            raw.filter { it.isDigit() || it == '+' }
+        }
+        mutableStateOf(local)
+    }
+    var showCountryPicker by remember { mutableStateOf(false) }
 
     val palette = AppThemeTokens.current
     val headerColor = palette.headerColor
 
-    val photoPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickVisualMedia()
-    ) { uri -> if (uri != null) viewModel.uploadNewAvatar(uri) }
+    val activePhotoModel: Any? = pendingAvatarUri ?: profile?.photoUrl?.takeIf { it.isNotBlank() }
+    val photoController = rememberProfilePhotoFlowController(
+        hasExistingPhoto = activePhotoModel != null,
+        photoModel = activePhotoModel,
+        displayName = name.ifBlank { profile?.displayName ?: "Member" },
+        onPhotoReady = viewModel::uploadNewAvatar,
+        onRemovePhoto = viewModel::removeProfilePhoto
+    )
 
     Scaffold(
         contentWindowInsets = WindowInsets.safeDrawing,
@@ -547,20 +602,22 @@ fun EditProfileScreen(
 
             Box(
                 contentAlignment = Alignment.BottomEnd,
-                modifier = Modifier.clickable(enabled = uploadProgress == null) {
-                    photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                }
+                modifier = Modifier
+                    .clickable(enabled = uploadProgress == null) {
+                        photoController.openPhotoOptions()
+                    }
+                    .testTag("edit_profile_avatar_container")
             ) {
                 UserAvatar(
                     name = name.ifBlank { profile?.displayName ?: "Member" },
                     photoUrl = profile?.photoUrl,
+                    localPreviewUri = pendingAvatarUri,
                     size = 96.dp
                 )
                 FilledTonalIconButton(
-                    onClick = {
-                        photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                    },
-                    enabled = uploadProgress == null
+                    onClick = { photoController.openPhotoOptions() },
+                    enabled = uploadProgress == null,
+                    modifier = Modifier.testTag("edit_profile_photo_button")
                 ) {
                     Icon(Icons.Default.AddAPhoto, contentDescription = "Change profile photo")
                 }
@@ -580,16 +637,48 @@ fun EditProfileScreen(
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth()
             )
-            OutlinedTextField(
-                value = phone,
-                onValueChange = { phone = it },
-                label = { Text("Phone Number") },
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth()
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    modifier = Modifier
+                        .height(56.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable { showCountryPicker = true }
+                        .testTag("edit_profile_country_selector")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("${selectedCountry.flagEmoji} ${selectedCountry.dialCode}")
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Select country code")
+                    }
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                OutlinedTextField(
+                    value = phone,
+                    onValueChange = { raw ->
+                        val cleaned = raw.filter { it.isDigit() || it == '+' }.take(16)
+                        phone = cleaned
+                        if (cleaned.startsWith("+")) {
+                            InputValidator.matchCountryForPhone(cleaned)?.let { selectedCountry = it }
+                        }
+                    },
+                    label = { Text("Phone Number") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.weight(1f).testTag("edit_profile_phone_input")
+                )
+            }
             Spacer(modifier = Modifier.height(8.dp))
             Button(
-                onClick = { viewModel.saveProfileEdits(name, about, phone, onBack) },
+                onClick = { viewModel.saveProfileEdits(name, about, selectedCountry.dialCode, phone, onBack) },
                 enabled = name.isNotBlank() && uploadProgress == null,
                 modifier = Modifier.fillMaxWidth().height(54.dp),
                 shape = RoundedCornerShape(28.dp),
@@ -598,6 +687,16 @@ fun EditProfileScreen(
                 Text("Save Changes")
             }
         }
+    }
+
+    if (showCountryPicker) {
+        CountryCodePickerSheet(
+            onDismiss = { showCountryPicker = false },
+            onSelect = {
+                selectedCountry = it
+                showCountryPicker = false
+            }
+        )
     }
 }
 
@@ -613,6 +712,8 @@ fun SettingsScreen(
     val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
     val appThemeStyle by viewModel.appThemeStyle.collectAsStateWithLifecycle()
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showShareApkDialog by remember { mutableStateOf(false) }
+    val apkInfo = remember(context) { AppShareHelper.getInstalledApkInfo(context) }
 
     val palette = AppThemeTokens.current
     val headerColor = palette.headerColor
@@ -748,6 +849,68 @@ fun SettingsScreen(
             item { HorizontalDivider(modifier = Modifier.padding(horizontal = 20.dp)) }
 
             item {
+                Text(
+                    text = "Share & App Build",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = palette.accentColor,
+                    modifier = Modifier.padding(horizontal = 20.dp)
+                )
+            }
+            item {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .clickable { showShareApkDialog = true }
+                        .testTag("settings_share_apk_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = palette.accentColor.copy(alpha = 0.14f),
+                            modifier = Modifier.size(42.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Default.Share,
+                                    contentDescription = "Share App APK",
+                                    tint = palette.accentColor,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Share Latest App APK",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = "v${apkInfo.versionName} (Build ${apkInfo.versionCode}) • ${apkInfo.formattedSize}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Text(
+                            text = "Share",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                            color = palette.buttonColor
+                        )
+                    }
+                }
+            }
+
+            item { HorizontalDivider(modifier = Modifier.padding(horizontal = 20.dp)) }
+
+            item {
                 Column(modifier = Modifier.padding(horizontal = 20.dp)) {
                     OutlinedButton(
                         onClick = { viewModel.signOut(context) },
@@ -770,6 +933,10 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    if (showShareApkDialog) {
+        ShareAppApkDialog(onDismiss = { showShareApkDialog = false })
     }
 
     if (showDeleteConfirm) {

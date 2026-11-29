@@ -18,6 +18,8 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -49,11 +51,30 @@ class ProfileSettingsViewModel(
     private val _uploadProgress = MutableStateFlow<Float?>(null)
     val uploadProgress: StateFlow<Float?> = _uploadProgress.asStateFlow()
 
+    private val _pendingAvatarUri = MutableStateFlow<Uri?>(null)
+    val pendingAvatarUri: StateFlow<Uri?> = _pendingAvatarUri.asStateFlow()
+
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
 
     private val _isErrorStatus = MutableStateFlow(false)
     val isErrorStatus: StateFlow<Boolean> = _isErrorStatus.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            val (profile, settings) = combine(userProfile, privateSettings) { p, s -> p to s }
+                .first { (p, s) -> p != null && s != null }
+            val phone = settings?.phoneNumber
+            if (profile != null && !phone.isNullOrBlank()) {
+                authRepository.syncPhoneLookupForCurrentUser(
+                    phoneNumber = phone,
+                    countryCode = settings.countryCode,
+                    displayName = profile.displayName,
+                    photoUrl = profile.photoUrl
+                )
+            }
+        }
+    }
 
     fun setThemeMode(mode: ThemeMode) {
         viewModelScope.launch {
@@ -91,23 +112,15 @@ class ProfileSettingsViewModel(
         viewModelScope.launch {
             _statusMessage.value = null
             _isErrorStatus.value = false
-            _uploadProgress.value = 0.05f
+            _pendingAvatarUri.value = uri
+            _uploadProgress.value = 0.08f
             storageRepository.uploadUri("avatars", uri, isAvatar = true).collect { prog ->
                 when (prog) {
                     is MediaUploadProgress.Uploading -> _uploadProgress.value = prog.fraction
                     is MediaUploadProgress.Completed -> {
-                        val current = userProfile.value ?: authRepository.getUserProfileOnce(currentUserId)
-                        val settings = privateSettings.value
-                        val fallbackName = authRepository.currentUser()?.displayName?.takeIf { it.isNotBlank() } ?: "Member"
-                        val saveResult = authRepository.createOrUpdateProfile(
-                            displayName = current?.displayName?.takeIf { it.isNotBlank() } ?: fallbackName,
-                            about = current?.about ?: "",
-                            photoUrl = prog.downloadUrl,
-                            phoneNumber = settings?.phoneNumber,
-                            countryCode = settings?.countryCode ?: "+91",
-                            discoverable = current?.discoverable ?: true
-                        )
+                        val saveResult = authRepository.updateProfilePhoto(prog.downloadUrl)
                         _uploadProgress.value = null
+                        _pendingAvatarUri.value = null
                         saveResult.fold(
                             onSuccess = {
                                 _isErrorStatus.value = false
@@ -121,6 +134,7 @@ class ProfileSettingsViewModel(
                     }
                     is MediaUploadProgress.Failed -> {
                         _uploadProgress.value = null
+                        _pendingAvatarUri.value = null
                         _isErrorStatus.value = true
                         _statusMessage.value = prog.message
                     }
@@ -129,18 +143,47 @@ class ProfileSettingsViewModel(
         }
     }
 
-    fun saveProfileEdits(displayName: String, about: String, phone: String, onDone: () -> Unit) {
+    fun removeProfilePhoto() {
+        viewModelScope.launch {
+            _statusMessage.value = null
+            _isErrorStatus.value = false
+            _pendingAvatarUri.value = null
+            _uploadProgress.value = 0.5f
+            val result = authRepository.updateProfilePhoto(null)
+            _uploadProgress.value = null
+            result.fold(
+                onSuccess = {
+                    _isErrorStatus.value = false
+                    _statusMessage.value = "Profile photo removed"
+                },
+                onFailure = { err ->
+                    _isErrorStatus.value = true
+                    _statusMessage.value = err.localizedMessage ?: "Could not remove profile photo."
+                }
+            )
+        }
+    }
+
+    fun saveProfileEdits(
+        displayName: String,
+        about: String,
+        countryCode: String,
+        phone: String,
+        onDone: () -> Unit
+    ) {
         viewModelScope.launch {
             _statusMessage.value = null
             _isErrorStatus.value = false
             val current = userProfile.value ?: authRepository.getUserProfileOnce(currentUserId)
             val settings = privateSettings.value
+            val effectiveCountry = countryCode.ifBlank { settings?.countryCode ?: "+91" }
+            val effectivePhone = phone.trim().ifBlank { settings?.phoneNumber }
             authRepository.createOrUpdateProfile(
                 displayName = displayName,
                 about = about,
                 photoUrl = current?.photoUrl,
-                phoneNumber = phone.ifBlank { settings?.phoneNumber },
-                countryCode = settings?.countryCode ?: "+91",
+                phoneNumber = effectivePhone,
+                countryCode = effectiveCountry,
                 discoverable = current?.discoverable ?: true
             ).fold(
                 onSuccess = {

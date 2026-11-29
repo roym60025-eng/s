@@ -3,9 +3,11 @@ package com.example.data.remote
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
+import android.os.Build
 import android.provider.OpenableColumns
 import android.util.Base64
 import android.util.Log
@@ -13,6 +15,7 @@ import android.webkit.MimeTypeMap
 import com.example.security.InputValidator
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.storage.FirebaseStorage
+import com.google.firebase.storage.StorageException
 import com.google.firebase.storage.StorageMetadata
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -41,16 +44,40 @@ sealed interface MediaUploadProgress {
 class StorageMediaRepository(
     private val appContext: Context,
     private val storage: FirebaseStorage = FirebaseStorage.getInstance().apply {
-        maxUploadRetryTimeMillis = 5_000L
-        maxOperationRetryTimeMillis = 5_000L
+        maxUploadRetryTimeMillis = 4_000L
+        maxOperationRetryTimeMillis = 4_000L
     },
     private val auth: FirebaseAuth = FirebaseAuth.getInstance()
 ) {
     companion object {
         private const val TAG = "StorageMediaRepo"
-        private const val AVATAR_INLINE_MAX_BYTES = 52 * 1024
-        private const val IMAGE_INLINE_MAX_BYTES = 220 * 1024
-        private const val STORAGE_IMAGE_TIMEOUT_MS = 7_500L
+        private const val AVATAR_INLINE_MAX_BYTES = 82 * 1024
+        private const val IMAGE_INLINE_MAX_BYTES = 240 * 1024
+        private const val STORAGE_IMAGE_TIMEOUT_MS = 4_000L
+        private const val STORAGE_AVATAR_TIMEOUT_MS = 2_500L
+    }
+
+    @Volatile
+    private var storageBucketUnavailable = false
+
+    private fun isPermanentStorageUnavailable(e: Exception): Boolean {
+        if (e is StorageException) {
+            if (e.errorCode == StorageException.ERROR_BUCKET_NOT_FOUND ||
+                e.errorCode == StorageException.ERROR_PROJECT_NOT_FOUND ||
+                e.errorCode == StorageException.ERROR_NOT_AUTHORIZED ||
+                e.errorCode == StorageException.ERROR_NOT_AUTHENTICATED
+            ) {
+                return true
+            }
+        }
+        val msg = e.message.orEmpty().lowercase()
+        return msg.contains("bucket") ||
+            msg.contains("does not exist") ||
+            msg.contains("not authorized") ||
+            msg.contains("permission denied") ||
+            msg.contains("404") ||
+            msg.contains("403") ||
+            msg.contains("400")
     }
 
     fun uploadUri(
@@ -85,33 +112,71 @@ class StorageMediaRepository(
         val ref = storage.reference.child("$folder/$uid/$safeName")
         val metadata = StorageMetadata.Builder().setContentType(mimeType).build()
 
-        if (mimeType.startsWith("image/") && mimeType != "image/gif") {
-            emit(MediaUploadProgress.Uploading(0.2f))
-            val initialBytes = compressImageAdaptive(
+        if (mimeType.startsWith("image/")) {
+            if (mimeType == "image/gif" && !storageBucketUnavailable) {
+                emit(MediaUploadProgress.Uploading(0.3f))
+                val remoteGifUrl = try {
+                    withTimeout(STORAGE_IMAGE_TIMEOUT_MS) {
+                        ref.putFile(uri, metadata).await()
+                        ref.downloadUrl.await().toString()
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    if (isPermanentStorageUnavailable(e)) storageBucketUnavailable = true
+                    Log.w(TAG, "GIF upload to Storage failed (${e.message}); falling back to inline frame.")
+                    null
+                }
+                if (!remoteGifUrl.isNullOrBlank()) {
+                    emit(MediaUploadProgress.Uploading(1f))
+                    emit(
+                        MediaUploadProgress.Completed(
+                            downloadUrl = remoteGifUrl,
+                            fileName = fileName,
+                            mimeType = "image/gif",
+                            sizeBytes = rawSize
+                        )
+                    )
+                    return@flow
+                }
+            }
+
+            val inlineMax = if (isAvatar) AVATAR_INLINE_MAX_BYTES else IMAGE_INLINE_MAX_BYTES
+            emit(MediaUploadProgress.Uploading(0.25f))
+            val compressedBytes = compressImageAdaptive(
                 uri = uri,
                 maxDim = if (isAvatar) 512 else 1280,
-                targetMaxBytes = if (isAvatar) AVATAR_INLINE_MAX_BYTES else IMAGE_INLINE_MAX_BYTES
+                targetMaxBytes = inlineMax
             )
-            if (initialBytes == null) {
+            if (compressedBytes == null) {
                 emit(MediaUploadProgress.Failed("Could not read selected image."))
                 return@flow
             }
-            if (initialBytes.size > maxBytes) {
+            if (compressedBytes.size > maxBytes) {
                 emit(MediaUploadProgress.Failed("Image exceeds size limit after compression."))
                 return@flow
             }
 
-            emit(MediaUploadProgress.Uploading(0.55f))
-            val remoteUrl = try {
-                withTimeout(STORAGE_IMAGE_TIMEOUT_MS) {
-                    ref.putBytes(initialBytes, metadata).await()
-                    ref.downloadUrl.await().toString()
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (e: Exception) {
-                Log.w(TAG, "Firebase Storage unavailable (${e.message}); using inline compressed image.")
+            val storageTimeoutMs = if (isAvatar) STORAGE_AVATAR_TIMEOUT_MS else STORAGE_IMAGE_TIMEOUT_MS
+            emit(MediaUploadProgress.Uploading(0.6f))
+            val remoteUrl = if (storageBucketUnavailable) {
                 null
+            } else {
+                try {
+                    withTimeout(storageTimeoutMs) {
+                        val uploadMeta = StorageMetadata.Builder().setContentType("image/jpeg").build()
+                        ref.putBytes(compressedBytes, uploadMeta).await()
+                        ref.downloadUrl.await().toString()
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    if (isPermanentStorageUnavailable(e)) {
+                        storageBucketUnavailable = true
+                    }
+                    Log.w(TAG, "Firebase Storage unavailable (${e.message}); using inline compressed image.")
+                    null
+                }
             }
 
             if (!remoteUrl.isNullOrBlank()) {
@@ -121,36 +186,23 @@ class StorageMediaRepository(
                         downloadUrl = remoteUrl,
                         fileName = fileName,
                         mimeType = "image/jpeg",
-                        sizeBytes = initialBytes.size.toLong()
+                        sizeBytes = compressedBytes.size.toLong()
+                    )
+                )
+            } else if (compressedBytes.size <= inlineMax) {
+                val dataUri = "data:image/jpeg;base64," +
+                    Base64.encodeToString(compressedBytes, Base64.NO_WRAP)
+                emit(MediaUploadProgress.Uploading(1f))
+                emit(
+                    MediaUploadProgress.Completed(
+                        downloadUrl = dataUri,
+                        fileName = fileName,
+                        mimeType = "image/jpeg",
+                        sizeBytes = compressedBytes.size.toLong()
                     )
                 )
             } else {
-                val inlineMax = if (isAvatar) AVATAR_INLINE_MAX_BYTES else IMAGE_INLINE_MAX_BYTES
-                val inlineBytes = if (initialBytes.size <= inlineMax) {
-                    initialBytes
-                } else {
-                    compressImageAdaptive(
-                        uri = uri,
-                        maxDim = if (isAvatar) 360 else 960,
-                        targetMaxBytes = inlineMax
-                    )
-                }
-
-                if (inlineBytes == null || inlineBytes.size > inlineMax) {
-                    emit(MediaUploadProgress.Failed("Selected image is too large to save."))
-                } else {
-                    val dataUri = "data:image/jpeg;base64," +
-                        Base64.encodeToString(inlineBytes, Base64.NO_WRAP)
-                    emit(MediaUploadProgress.Uploading(1f))
-                    emit(
-                        MediaUploadProgress.Completed(
-                            downloadUrl = dataUri,
-                            fileName = fileName,
-                            mimeType = "image/jpeg",
-                            sizeBytes = inlineBytes.size.toLong()
-                        )
-                    )
-                }
+                emit(MediaUploadProgress.Failed("Selected image is too large to save."))
             }
             return@flow
         }
@@ -173,7 +225,7 @@ class StorageMediaRepository(
             throw ce
         } catch (e: Exception) {
             val friendly = if (mimeType.startsWith("video/")) {
-                "Video upload requires Firebase Storage to be enabled in Firebase Console. Photo and text stories work right away."
+                "Video upload requires Firebase Storage to be enabled in Firebase Console. Photos and text work right away."
             } else {
                 e.localizedMessage ?: "Upload failed. Verify Firebase Storage is enabled in Firebase Console."
             }
@@ -270,73 +322,149 @@ class StorageMediaRepository(
         maxDim: Int,
         targetMaxBytes: Int
     ): ByteArray? {
+        var decoded: Bitmap? = null
+        var oriented: Bitmap? = null
+        var opaqueBase: Bitmap? = null
         return try {
-            val decoded = decodeSampledBitmap(uri, maxDim) ?: return null
-            val rotated = applyExifOrientation(uri, decoded)
+            val rawBitmap = decodeSampledBitmap(uri, maxDim) ?: return null
+            decoded = rawBitmap
+            val orientedBitmap = applyExifOrientation(uri, rawBitmap)
+            oriented = orientedBitmap
+            if (orientedBitmap !== rawBitmap && !rawBitmap.isRecycled) {
+                rawBitmap.recycle()
+                decoded = null
+            }
 
-            var working = rotated
+            // Composite onto an opaque white ARGB_8888 canvas so transparent PNG/WebP images
+            // never turn black when compressed to JPEG.
+            val baseBitmap = ensureOpaqueBitmap(orientedBitmap)
+            opaqueBase = baseBitmap
+            if (baseBitmap !== orientedBitmap && !orientedBitmap.isRecycled) {
+                orientedBitmap.recycle()
+                oriented = null
+            }
+
             var bestBytes: ByteArray? = null
+            val dimAttempts = listOf(
+                maxDim,
+                (maxDim * 0.72f).toInt().coerceAtLeast(96),
+                (maxDim * 0.52f).toInt().coerceAtLeast(96),
+                480,
+                320,
+                224,
+                160,
+                128,
+                96
+            ).filter { it <= maxDim }.distinct().sortedDescending()
+            val qualityLadder = listOf(86, 74, 62, 50, 38, 28)
 
-            val dimAttempts = listOf(maxDim, (maxDim * 0.72f).toInt().coerceAtLeast(240))
             for (targetDim in dimAttempts) {
                 val ratio = minOf(
-                    targetDim.toFloat() / working.width,
-                    targetDim.toFloat() / working.height,
+                    targetDim.toFloat() / baseBitmap.width.coerceAtLeast(1),
+                    targetDim.toFloat() / baseBitmap.height.coerceAtLeast(1),
                     1f
                 )
                 val scaled = if (ratio < 1f) {
                     Bitmap.createScaledBitmap(
-                        working,
-                        (working.width * ratio).toInt().coerceAtLeast(1),
-                        (working.height * ratio).toInt().coerceAtLeast(1),
+                        baseBitmap,
+                        (baseBitmap.width * ratio).toInt().coerceAtLeast(1),
+                        (baseBitmap.height * ratio).toInt().coerceAtLeast(1),
                         true
                     )
                 } else {
-                    working
+                    baseBitmap
                 }
 
-                for (quality in listOf(82, 68, 54, 42)) {
+                for (quality in qualityLadder) {
                     val out = ByteArrayOutputStream()
                     scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
                     val candidate = out.toByteArray()
-                    bestBytes = candidate
+                    if (bestBytes == null || candidate.size < bestBytes.size) {
+                        bestBytes = candidate
+                    }
                     if (candidate.size <= targetMaxBytes) {
-                        if (scaled !== working) scaled.recycle()
-                        if (working !== decoded) working.recycle()
-                        decoded.recycle()
+                        if (scaled !== baseBitmap && !scaled.isRecycled) scaled.recycle()
                         return candidate
                     }
                 }
-                if (scaled !== working) scaled.recycle()
+                if (scaled !== baseBitmap && !scaled.isRecycled) scaled.recycle()
             }
 
-            if (working !== decoded) working.recycle()
-            decoded.recycle()
             bestBytes
         } catch (e: Exception) {
             Log.e(TAG, "Image compression failed", e)
             null
+        } finally {
+            if (opaqueBase != null && !opaqueBase.isRecycled) opaqueBase.recycle()
+            if (oriented != null && !oriented.isRecycled) oriented.recycle()
+            if (decoded != null && !decoded.isRecycled) decoded.recycle()
+        }
+    }
+
+    private fun ensureOpaqueBitmap(source: Bitmap): Bitmap {
+        if (!source.hasAlpha() && source.config == Bitmap.Config.ARGB_8888) {
+            return source
+        }
+        return try {
+            val out = Bitmap.createBitmap(
+                source.width.coerceAtLeast(1),
+                source.height.coerceAtLeast(1),
+                Bitmap.Config.ARGB_8888
+            )
+            val canvas = android.graphics.Canvas(out)
+            canvas.drawColor(android.graphics.Color.WHITE)
+            canvas.drawBitmap(source, 0f, 0f, null)
+            out
+        } catch (_: Exception) {
+            source
         }
     }
 
     private fun decodeSampledBitmap(uri: Uri, maxDim: Int): Bitmap? {
         val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        appContext.contentResolver.openInputStream(uri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, boundsOpts)
-        } ?: return null
-
-        var inSampleSize = 1
-        val maxSide = maxOf(boundsOpts.outWidth, boundsOpts.outHeight)
-        if (maxSide > maxDim) {
-            val half = maxSide / 2
-            while (half / inSampleSize >= maxDim) {
-                inSampleSize *= 2
+        runCatching {
+            appContext.contentResolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, boundsOpts)
             }
         }
-        val decodeOpts = BitmapFactory.Options().apply { this.inSampleSize = inSampleSize }
-        return appContext.contentResolver.openInputStream(uri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, decodeOpts)
+
+        if (boundsOpts.outWidth > 0 && boundsOpts.outHeight > 0) {
+            var inSampleSize = 1
+            val maxSide = maxOf(boundsOpts.outWidth, boundsOpts.outHeight)
+            if (maxSide > maxDim) {
+                val half = maxSide / 2
+                while (half / inSampleSize >= maxDim) {
+                    inSampleSize *= 2
+                }
+            }
+            val decodeOpts = BitmapFactory.Options().apply { this.inSampleSize = inSampleSize }
+            val bmp = runCatching {
+                appContext.contentResolver.openInputStream(uri)?.use { stream ->
+                    BitmapFactory.decodeStream(stream, null, decodeOpts)
+                }
+            }.getOrNull()
+            if (bmp != null) return bmp
         }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            return runCatching {
+                val source = ImageDecoder.createSource(appContext.contentResolver, uri)
+                ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    val w = info.size.width
+                    val h = info.size.height
+                    val maxSide = maxOf(w, h)
+                    if (maxSide > maxDim && maxSide > 0) {
+                        val scale = maxDim.toFloat() / maxSide.toFloat()
+                        decoder.setTargetSize(
+                            (w * scale).toInt().coerceAtLeast(1),
+                            (h * scale).toInt().coerceAtLeast(1)
+                        )
+                    }
+                }
+            }.getOrNull()
+        }
+        return null
     }
 
     private fun applyExifOrientation(uri: Uri, bitmap: Bitmap): Bitmap {
@@ -368,13 +496,57 @@ class StorageMediaRepository(
     }
 
     private fun resolveMimeType(uri: Uri, fileName: String): String {
-        appContext.contentResolver.getType(uri)?.let { return it }
+        appContext.contentResolver.getType(uri)
+            ?.takeIf { it.isNotBlank() && it != "application/octet-stream" }
+            ?.let { return it }
+
         val ext = fileName.substringAfterLast('.', "").lowercase()
         if (ext.isNotBlank()) {
-            MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.let { return it }
+            MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+                ?.takeIf { it.isNotBlank() && it != "application/octet-stream" }
+                ?.let { return it }
         }
-        return "image/jpeg".takeIf { uri.scheme == "file" && ext in listOf("jpg", "jpeg", "png", "webp") }
-            ?: "application/octet-stream"
+        if (ext in listOf("jpg", "jpeg", "png", "webp", "heic", "heif", "bmp")) {
+            return "image/$ext"
+        }
+
+        val sniffedImageMime = sniffImageMime(uri)
+        if (sniffedImageMime != null) return sniffedImageMime
+
+        return appContext.contentResolver.getType(uri) ?: "application/octet-stream"
+    }
+
+    private fun sniffImageMime(uri: Uri): String? {
+        val fromFactory = runCatching {
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            appContext.contentResolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, opts)
+            }
+            if (opts.outWidth > 0 && opts.outHeight > 0) {
+                opts.outMimeType?.takeIf { it.startsWith("image/") } ?: "image/jpeg"
+            } else {
+                null
+            }
+        }.getOrNull()
+        if (fromFactory != null) return fromFactory
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val canDecode = runCatching {
+                val source = ImageDecoder.createSource(appContext.contentResolver, uri)
+                var decoded: Bitmap? = null
+                try {
+                    decoded = ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
+                        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                        decoder.setTargetSampleSize(4)
+                    }
+                    decoded.width > 0 && decoded.height > 0
+                } finally {
+                    decoded?.recycle()
+                }
+            }.getOrDefault(false)
+            if (canDecode) return "image/jpeg"
+        }
+        return null
     }
 
     private fun resolveFileName(uri: Uri): String? {

@@ -11,6 +11,10 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -29,6 +33,7 @@ import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -53,7 +58,6 @@ import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
-import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Mic
@@ -66,6 +70,7 @@ import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -92,9 +97,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -103,17 +111,25 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.example.ManojSonaliApp
+import com.example.R
 import com.example.domain.model.ChatMessage
+import com.example.domain.model.DeliveryStatus
 import com.example.domain.model.MessageType
 import com.example.domain.model.UiState
 import com.example.domain.model.UserProfile
+import com.example.presentation.components.AnimatedTypingDots
 import com.example.presentation.components.ChatDoodleWallpaper
 import com.example.presentation.components.DeliveryTickIcon
 import com.example.presentation.components.ErrorBannerCard
 import com.example.presentation.components.LoadingStateBox
+import com.example.presentation.components.OfflineQueueBanner
+import com.example.presentation.components.TypingIndicatorBubble
 import com.example.presentation.components.UserAvatar
 import com.example.presentation.components.VoiceMessageBubbleContent
 import com.example.presentation.components.VoiceRecordingBar
@@ -138,9 +154,18 @@ fun ChatDetailScreen(
 ) {
     val context = LocalContext.current
     val app = context.applicationContext as? ManojSonaliApp
-    DisposableEffect(viewModel.chatId) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, viewModel.chatId) {
         app?.container?.notificationMonitor?.setActiveChat(viewModel.chatId)
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                viewModel.clearTyping()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            viewModel.clearTyping(detached = true)
             app?.container?.notificationMonitor?.setActiveChat(null)
             viewModel.cancelVoiceRecording()
             app?.container?.voiceRecorderPlayer?.stopPlayback()
@@ -148,15 +173,20 @@ fun ChatDetailScreen(
     }
     val chatRoom by viewModel.chatRoom.collectAsStateWithLifecycle()
     val peerUser by viewModel.peerUser.collectAsStateWithLifecycle()
+    val privateSettings by viewModel.privateSettings.collectAsStateWithLifecycle()
+    val isPeerTyping by viewModel.isPeerTyping.collectAsStateWithLifecycle()
     val messagesState by viewModel.messagesState.collectAsStateWithLifecycle()
     val allUsers by viewModel.allUsers.collectAsStateWithLifecycle()
     val composerText by viewModel.composerText.collectAsStateWithLifecycle()
     val replyingTo by viewModel.replyingTo.collectAsStateWithLifecycle()
     val editingMessage by viewModel.editingMessage.collectAsStateWithLifecycle()
     val uploadProgress by viewModel.uploadProgress.collectAsStateWithLifecycle()
+    val uploadingPreviewUri by viewModel.uploadingPreviewUri.collectAsStateWithLifecycle()
     val actionError by viewModel.actionError.collectAsStateWithLifecycle()
     val recordingState by viewModel.voiceRecordingState.collectAsStateWithLifecycle()
     val playbackState by viewModel.voicePlaybackState.collectAsStateWithLifecycle()
+    val isOnline by (app?.container?.connectivityObserver?.isOnline
+        ?: kotlinx.coroutines.flow.MutableStateFlow(true)).collectAsStateWithLifecycle()
 
     LaunchedEffect(playbackState.errorMessage) {
         val msg = playbackState.errorMessage ?: return@LaunchedEffect
@@ -170,6 +200,7 @@ fun ChatDetailScreen(
     var showTopMenu by remember { mutableStateOf(false) }
     var forwardTargetMessage by remember { mutableStateOf<ChatMessage?>(null) }
     var previewMediaMessage by remember { mutableStateOf<ChatMessage?>(null) }
+    var pendingSendPreview by remember { mutableStateOf<PendingChatMediaPreview?>(null) }
 
     val listState = rememberLazyListState()
     val palette = AppThemeTokens.current
@@ -179,13 +210,17 @@ fun ChatDetailScreen(
     val imagePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
-        if (uri != null) viewModel.sendMediaUri(uri, MessageType.IMAGE)
+        if (uri != null) {
+            pendingSendPreview = PendingChatMediaPreview(uri, MessageType.IMAGE)
+        }
     }
 
     val videoPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
-        if (uri != null) viewModel.sendMediaUri(uri, MessageType.VIDEO)
+        if (uri != null) {
+            pendingSendPreview = PendingChatMediaPreview(uri, MessageType.VIDEO)
+        }
     }
 
     val documentPicker = rememberLauncherForActivityResult(
@@ -218,14 +253,60 @@ fun ChatDetailScreen(
         CameraCaptureScreen(
             onCaptured = { uri ->
                 showCamera = false
-                viewModel.sendMediaUri(uri, MessageType.IMAGE)
+                pendingSendPreview = PendingChatMediaPreview(uri, MessageType.IMAGE)
             },
             onClose = { showCamera = false }
         )
         return
     }
 
-    val isPeerTyping = chatRoom?.typingUserIds?.any { it != viewModel.currentUserId } == true
+    pendingSendPreview?.let { preview ->
+        ChatMediaSendPreviewDialog(
+            preview = preview,
+            recipientName = peerUser?.displayName ?: "Conversation",
+            onDismiss = { pendingSendPreview = null },
+            onConfirmSend = { caption ->
+                viewModel.sendMediaUri(preview.uri, preview.type, caption)
+                pendingSendPreview = null
+            },
+            onChangeMedia = {
+                if (preview.type == MessageType.VIDEO) {
+                    videoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+                } else {
+                    imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                }
+            },
+            onConfirmSendUri = { rotatedUri, caption ->
+                viewModel.sendMediaUri(rotatedUri, preview.type, caption)
+                pendingSendPreview = null
+            }
+        )
+        return
+    }
+
+    previewMediaMessage?.let { mediaMsg ->
+        val senderLabel = if (mediaMsg.senderId == viewModel.currentUserId) {
+            "You"
+        } else {
+            peerUser?.displayName ?: mediaMsg.senderName ?: "Media"
+        }
+        FullScreenChatImageViewerDialog(
+            item = ViewerMediaItem(
+                mediaUrl = mediaMsg.mediaUrl,
+                type = mediaMsg.messageType,
+                title = senderLabel,
+                subtitle = DateTimeUtils.formatMessageTime(mediaMsg.timestamp),
+                caption = mediaMsg.text
+            ),
+            onDismiss = { previewMediaMessage = null },
+            onDownload = {
+                viewModel.downloadMediaToCache(mediaMsg) { msg ->
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                }
+            }
+        )
+        return
+    }
 
     Scaffold(
         contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
@@ -259,16 +340,34 @@ fun ChatDetailScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            Text(
-                                text = when {
-                                    isPeerTyping -> "typing..."
-                                    peerUser?.online == true -> "online"
-                                    peerUser?.lastSeen != null -> "last seen ${DateTimeUtils.formatLastSeen(peerUser?.lastSeen)}"
-                                    else -> "Manoj & Sonali"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color.White.copy(alpha = 0.85f)
-                            )
+                            if (isPeerTyping) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.testTag("chat_typing_status")
+                                ) {
+                                    AnimatedTypingDots(
+                                        color = Color.White,
+                                        dotSize = 4.dp,
+                                        spacing = 3.dp
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = stringResource(R.string.chat_typing_label),
+                                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                        color = Color.White.copy(alpha = 0.95f)
+                                    )
+                                }
+                            } else {
+                                Text(
+                                    text = when {
+                                        peerUser?.online == true -> "online"
+                                        peerUser?.lastSeen != null -> "last seen ${DateTimeUtils.formatLastSeen(peerUser?.lastSeen)}"
+                                        else -> "Manoj & Sonali"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color.White.copy(alpha = 0.85f)
+                                )
+                            }
                         }
                     }
                 },
@@ -331,6 +430,9 @@ fun ChatDetailScreen(
                 .consumeWindowInsets(innerPadding)
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
+                AnimatedVisibility(visible = !isOnline) {
+                    OfflineQueueBanner()
+                }
                 if (uploadProgress != null) {
                     LinearProgressIndicator(
                         progress = { uploadProgress ?: 0f },
@@ -353,25 +455,64 @@ fun ChatDetailScreen(
                         is UiState.Error -> ErrorBannerCard(state.message, modifier = Modifier.padding(16.dp))
                         is UiState.Success -> {
                             val msgs = state.data
-                            LaunchedEffect(msgs.size) {
+                            val hasOlderButton = msgs.size >= 40
+                            val bottomScrollIndex = ((if (hasOlderButton) 1 else 0) + msgs.size - if (isPeerTyping) 0 else 1).coerceAtLeast(0)
+                            val lastMessageId = msgs.lastOrNull()?.id
+                            val readReceiptsEnabled = privateSettings?.readReceiptsEnabled ?: true
+                            val pendingReceiptCount = msgs.count {
+                                it.senderId != viewModel.currentUserId &&
+                                    (it.status != DeliveryStatus.READ || (readReceiptsEnabled && viewModel.currentUserId !in it.readBy))
+                            }
+                            val unreadCount = chatRoom?.unreadFor(viewModel.currentUserId) ?: 0
+
+                            LaunchedEffect(msgs.size, lastMessageId, uploadingPreviewUri) {
+                                if (msgs.isNotEmpty() || uploadingPreviewUri != null) {
+                                    listState.animateScrollToItem(bottomScrollIndex)
+                                }
+                            }
+
+                            LaunchedEffect(lastMessageId, pendingReceiptCount, unreadCount, readReceiptsEnabled) {
                                 if (msgs.isNotEmpty()) {
-                                    listState.animateScrollToItem(msgs.lastIndex)
                                     viewModel.markMessagesAsRead(msgs)
                                 }
                             }
 
+                            LaunchedEffect(isPeerTyping) {
+                                if (isPeerTyping && msgs.isNotEmpty()) {
+                                    val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                                    val totalItems = listState.layoutInfo.totalItemsCount
+                                    if (totalItems <= 10 || lastVisible >= (totalItems - 3)) {
+                                        listState.animateScrollToItem(bottomScrollIndex)
+                                    }
+                                }
+                            }
+
                             if (msgs.isEmpty()) {
-                                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Box(modifier = Modifier.fillMaxSize()) {
                                     Surface(
                                         shape = RoundedCornerShape(16.dp),
                                         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
-                                        tonalElevation = 1.dp
+                                        tonalElevation = 1.dp,
+                                        modifier = Modifier.align(Alignment.Center)
                                     ) {
                                         Text(
                                             text = "Say hello to start this conversation.",
                                             style = MaterialTheme.typography.bodyMedium,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp)
+                                        )
+                                    }
+                                    androidx.compose.animation.AnimatedVisibility(
+                                        visible = isPeerTyping,
+                                        enter = fadeIn() + expandVertically(),
+                                        exit = fadeOut() + shrinkVertically(),
+                                        modifier = Modifier
+                                            .align(Alignment.BottomStart)
+                                            .padding(horizontal = 10.dp, vertical = 10.dp)
+                                    ) {
+                                        TypingIndicatorBubble(
+                                            peerName = peerUser?.displayName ?: "Contact",
+                                            peerPhotoUrl = peerUser?.photoUrl
                                         )
                                     }
                                 }
@@ -382,7 +523,7 @@ fun ChatDetailScreen(
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    if (msgs.size >= 40) {
+                                    if (hasOlderButton) {
                                         item {
                                             TextButton(
                                                 onClick = viewModel::loadOlderMessages,
@@ -421,6 +562,7 @@ fun ChatDetailScreen(
                                         val isMine = msg.senderId == viewModel.currentUserId
                                         ChatMessageBubble(
                                             message = msg,
+                                            currentUserId = viewModel.currentUserId,
                                             isMine = isMine,
                                             playbackState = playbackState,
                                             onPlayVoice = { viewModel.toggleVoicePlayback(msg) },
@@ -438,6 +580,70 @@ fun ChatDetailScreen(
                                                 Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
                                             }
                                         )
+                                    }
+
+                                    if (uploadingPreviewUri != null) {
+                                        item(key = "uploading_photo_preview") {
+                                            Box(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                contentAlignment = Alignment.CenterEnd
+                                            ) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(
+                                                        topStart = 16.dp,
+                                                        topEnd = 16.dp,
+                                                        bottomStart = 16.dp,
+                                                        bottomEnd = 4.dp
+                                                    ),
+                                                    color = palette.outgoingBubbleColor,
+                                                    shadowElevation = 0.8.dp,
+                                                    modifier = Modifier.widthIn(max = 260.dp)
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier.padding(4.dp),
+                                                        contentAlignment = Alignment.Center
+                                                    ) {
+                                                        AsyncImage(
+                                                            model = uploadingPreviewUri,
+                                                            contentDescription = "Uploading photo preview",
+                                                            contentScale = ContentScale.Crop,
+                                                            modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .height(190.dp)
+                                                                .clip(RoundedCornerShape(12.dp))
+                                                        )
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .matchParentSize()
+                                                                .clip(RoundedCornerShape(12.dp))
+                                                                .background(Color.Black.copy(alpha = 0.35f)),
+                                                            contentAlignment = Alignment.Center
+                                                        ) {
+                                                            CircularProgressIndicator(
+                                                                progress = { uploadProgress ?: 0.25f },
+                                                                color = Color.White,
+                                                                strokeWidth = 3.dp,
+                                                                modifier = Modifier.size(38.dp)
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    item(key = "typing_indicator_footer") {
+                                        androidx.compose.animation.AnimatedVisibility(
+                                            visible = isPeerTyping,
+                                            enter = fadeIn() + expandVertically(),
+                                            exit = fadeOut() + shrinkVertically()
+                                        ) {
+                                            TypingIndicatorBubble(
+                                                peerName = peerUser?.displayName ?: "Contact",
+                                                peerPhotoUrl = peerUser?.photoUrl,
+                                                modifier = Modifier.padding(top = 2.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -733,60 +939,6 @@ fun ChatDetailScreen(
         )
     }
 
-    previewMediaMessage?.let { mediaMsg ->
-        Dialog(onDismissRequest = { previewMediaMessage = null }) {
-            Surface(
-                shape = RoundedCornerShape(24.dp),
-                color = Color.Black,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(12.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = mediaMsg.mediaName ?: "Media Preview",
-                            color = Color.White,
-                            style = MaterialTheme.typography.titleSmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        IconButton(onClick = {
-                            viewModel.downloadMediaToCache(mediaMsg) { msg ->
-                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                            }
-                        }) {
-                            Icon(Icons.Default.Download, contentDescription = "Download", tint = Color.White)
-                        }
-                        IconButton(onClick = { previewMediaMessage = null }) {
-                            Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White)
-                        }
-                    }
-                    when (mediaMsg.messageType) {
-                        MessageType.IMAGE -> AsyncImage(
-                            model = mediaMsg.mediaUrl,
-                            contentDescription = "Full image preview",
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxWidth().height(340.dp)
-                        )
-                        MessageType.VIDEO -> AndroidView(
-                            factory = { ctx ->
-                                VideoView(ctx).apply {
-                                    setVideoPath(mediaMsg.mediaUrl)
-                                    setOnPreparedListener { it.isLooping = true; start() }
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth().height(320.dp)
-                        )
-                        else -> Unit
-                    }
-                }
-            }
-        }
-    }
 }
 
 private fun formatDaySeparator(date: Date?): String? {
@@ -834,6 +986,7 @@ private fun AttachOptionItem(
 @Composable
 private fun ChatMessageBubble(
     message: ChatMessage,
+    currentUserId: String,
     isMine: Boolean,
     playbackState: VoicePlaybackState,
     onPlayVoice: () -> Unit,
@@ -849,6 +1002,7 @@ private fun ChatMessageBubble(
 ) {
     val palette = AppThemeTokens.current
     val isDark = palette.isDark
+    val haptics = LocalHapticFeedback.current
     var showMenu by remember { mutableStateOf(false) }
 
     val shape = if (isMine) {
@@ -867,6 +1021,10 @@ private fun ChatMessageBubble(
         horizontalAlignment = if (isMine) Alignment.End else Alignment.Start
     ) {
         Box {
+            val isCaptionlessImage = !message.isDeleted &&
+                message.messageType == MessageType.IMAGE &&
+                message.text.isBlank()
+
             Surface(
                 shape = shape,
                 shadowElevation = 0.8.dp,
@@ -882,15 +1040,23 @@ private fun ChatMessageBubble(
                                 onPlayVoice()
                             }
                         },
-                        onLongClick = { if (!message.isDeleted) showMenu = true }
+                        onLongClick = {
+                            if (!message.isDeleted) {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                showMenu = true
+                            }
+                        }
                     )
             ) {
-                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                val outerPadH = if (!message.isDeleted && message.messageType == MessageType.IMAGE) 4.dp else 12.dp
+                val outerPadV = if (!message.isDeleted && message.messageType == MessageType.IMAGE) 4.dp else 8.dp
+                Column(modifier = Modifier.padding(horizontal = outerPadH, vertical = outerPadV)) {
                     if (message.forwarded) {
                         Text(
                             text = "Forwarded",
                             style = MaterialTheme.typography.labelSmall.copy(fontStyle = FontStyle.Italic),
-                            color = metaColor
+                            color = metaColor,
+                            modifier = if (outerPadH == 4.dp) Modifier.padding(horizontal = 8.dp, vertical = 2.dp) else Modifier
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                     }
@@ -899,7 +1065,13 @@ private fun ChatMessageBubble(
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = Color.Black.copy(alpha = if (isDark) 0.25f else 0.06f),
-                            modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(
+                                    start = if (outerPadH == 4.dp) 4.dp else 0.dp,
+                                    end = if (outerPadH == 4.dp) 4.dp else 0.dp,
+                                    bottom = 6.dp
+                                )
                         ) {
                             Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
                                 Text(
@@ -934,13 +1106,49 @@ private fun ChatMessageBubble(
                                         contentScale = ContentScale.Crop,
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .height(195.dp)
+                                            .heightIn(min = 165.dp, max = 250.dp)
                                             .clip(RoundedCornerShape(12.dp))
                                     )
+                                    if (isCaptionlessImage) {
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = Color.Black.copy(alpha = 0.52f),
+                                            modifier = Modifier
+                                                .align(Alignment.BottomEnd)
+                                                .padding(6.dp)
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                            ) {
+                                                Text(
+                                                    text = DateTimeUtils.formatMessageTime(message.timestamp),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = Color.White
+                                                )
+                                                if (isMine) {
+                                                    Spacer(modifier = Modifier.width(4.dp))
+                                                    DeliveryTickIcon(
+                                                        status = message.status,
+                                                        tintDefault = Color.White,
+                                                        pendingSync = message.pendingSync,
+                                                        modifier = Modifier.testTag("message_delivery_status_${message.id}")
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                                 if (message.text.isNotBlank()) {
                                     Spacer(modifier = Modifier.height(6.dp))
-                                    Text(message.text, style = MaterialTheme.typography.bodyLarge, color = textColor)
+                                    RichMessageTextWithLinkCard(
+                                        text = message.text,
+                                        textColor = textColor,
+                                        metaColor = metaColor,
+                                        accentColor = palette.accentColor,
+                                        isDark = isDark,
+                                        modifier = Modifier.padding(horizontal = 8.dp)
+                                    )
                                 }
                             }
                             MessageType.VIDEO -> {
@@ -954,7 +1162,11 @@ private fun ChatMessageBubble(
                                     }
                                 }
                                 Spacer(modifier = Modifier.height(4.dp))
-                                Text(message.mediaName ?: "Video", style = MaterialTheme.typography.bodySmall, color = textColor)
+                                Text(
+                                    text = message.text.ifBlank { message.mediaName ?: "Video" },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = textColor
+                                )
                             }
                             MessageType.VOICE, MessageType.AUDIO -> {
                                 VoiceMessageBubbleContent(
@@ -993,56 +1205,59 @@ private fun ChatMessageBubble(
                                 }
                             }
                             MessageType.TEXT -> {
-                                Text(
+                                RichMessageTextWithLinkCard(
                                     text = message.text,
-                                    style = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp),
-                                    color = textColor
+                                    textColor = textColor,
+                                    metaColor = metaColor,
+                                    accentColor = palette.accentColor,
+                                    isDark = isDark
                                 )
                             }
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(3.dp))
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.End,
-                        modifier = Modifier.align(Alignment.End)
-                    ) {
-                        if (message.editedAt != null && !message.isDeleted) {
+                    if (!isCaptionlessImage) {
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.End,
+                            modifier = Modifier
+                                .align(Alignment.End)
+                                .padding(horizontal = if (outerPadH == 4.dp) 6.dp else 0.dp)
+                        ) {
+                            if (message.editedAt != null && !message.isDeleted) {
+                                Text(
+                                    text = "edited · ",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = metaColor
+                                )
+                            }
                             Text(
-                                text = "edited · ",
+                                text = DateTimeUtils.formatMessageTime(message.timestamp),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = metaColor
                             )
-                        }
-                        Text(
-                            text = DateTimeUtils.formatMessageTime(message.timestamp),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = metaColor
-                        )
-                        if (isMine) {
-                            Spacer(modifier = Modifier.width(4.dp))
-                            DeliveryTickIcon(
-                                status = message.status,
-                                tintDefault = metaColor
-                            )
+                            if (isMine) {
+                                Spacer(modifier = Modifier.width(4.dp))
+                                DeliveryTickIcon(
+                                    status = message.status,
+                                    tintDefault = metaColor,
+                                    pendingSync = message.pendingSync,
+                                    modifier = Modifier.testTag("message_delivery_status_${message.id}")
+                                )
+                            }
                         }
                     }
                 }
             }
 
-            DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
-                Row(modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
-                    listOf("❤️", "👍", "😂", "🔥", "🙏").forEach { emoji ->
-                        Text(
-                            text = emoji,
-                            style = MaterialTheme.typography.titleLarge,
-                            modifier = Modifier
-                                .clickable { showMenu = false; onReact(emoji) }
-                                .padding(horizontal = 6.dp)
-                        )
-                    }
-                }
+            MessageReactionActionMenu(
+                expanded = showMenu,
+                messageId = message.id,
+                selectedEmoji = message.reactions[currentUserId],
+                onDismiss = { showMenu = false },
+                onReact = onReact
+            ) {
                 DropdownMenuItem(
                     text = { Text("Reply") },
                     leadingIcon = { Icon(Icons.AutoMirrored.Filled.Reply, null) },
@@ -1076,20 +1291,14 @@ private fun ChatMessageBubble(
             }
         }
 
-        if (message.reactions.isNotEmpty()) {
-            Surface(
-                shape = RoundedCornerShape(50),
-                tonalElevation = 2.dp,
-                color = MaterialTheme.colorScheme.surface,
-                modifier = Modifier.padding(top = 2.dp)
-            ) {
-                Text(
-                    text = message.reactions.values.groupingBy { it }.eachCount()
-                        .entries.joinToString(" ") { (e, c) -> if (c > 1) "$e$c" else e },
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                )
-            }
+        if (!message.isDeleted && message.reactions.isNotEmpty()) {
+            MessageReactionsRow(
+                messageId = message.id,
+                reactions = message.reactions,
+                currentUserId = currentUserId,
+                isMine = isMine,
+                onToggleReaction = onReact
+            )
         }
     }
 }

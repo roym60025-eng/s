@@ -73,9 +73,13 @@ class AuthViewModel(
                 localDigits = e164.removePrefix(match.dialCode).filter { it.isDigit() }
             }
         }
+        val fallbackName = user.displayName
+            ?.takeIf { it.isNotBlank() }
+            ?: user.email?.substringBefore("@")?.takeIf { it.isNotBlank() }
+            ?: ""
         _uiState.update { state ->
             state.copy(
-                displayName = state.displayName.ifBlank { user.displayName.orEmpty() },
+                displayName = state.displayName.ifBlank { fallbackName },
                 uploadedAvatarUrl = state.uploadedAvatarUrl ?: user.photoUrl?.toString(),
                 selectedCountry = matchedCountry,
                 phoneNumberInput = localDigits
@@ -93,7 +97,28 @@ class AuthViewModel(
     }
 
     fun onPhoneNumberChanged(value: String) {
-        _uiState.update { it.copy(phoneNumberInput = value.filter { ch -> ch.isDigit() }, errorMessage = null) }
+        val trimmed = value.trim()
+        if (trimmed.startsWith("+")) {
+            val matched = InputValidator.matchCountryForPhone(trimmed)
+            if (matched != null) {
+                val codeDigits = matched.dialCode.filter { it.isDigit() }
+                val localDigits = trimmed.drop(1).filter { it.isDigit() }.removePrefix(codeDigits)
+                _uiState.update {
+                    it.copy(
+                        selectedCountry = matched,
+                        phoneNumberInput = localDigits.take(15),
+                        errorMessage = null
+                    )
+                }
+                return
+            }
+        }
+        _uiState.update {
+            it.copy(
+                phoneNumberInput = value.filter { ch -> ch.isDigit() }.take(15),
+                errorMessage = null
+            )
+        }
     }
 
     fun onOtpChanged(value: String) {
@@ -119,10 +144,14 @@ class AuthViewModel(
             result.fold(
                 onSuccess = { user ->
                     val existing = authRepository.getUserProfileOnce(user.uid)
+                    val defaultDisplayName = user.displayName
+                        ?.takeIf { it.isNotBlank() }
+                        ?: user.email?.substringBefore("@")?.takeIf { it.isNotBlank() }
+                        ?: ""
                     _uiState.update {
                         it.copy(
                             isLoading = false,
-                            displayName = user.displayName.orEmpty(),
+                            displayName = defaultDisplayName,
                             uploadedAvatarUrl = user.photoUrl?.toString()
                         )
                     }
@@ -293,6 +322,18 @@ class AuthViewModel(
         }
     }
 
+    fun removeAvatar() {
+        _uiState.update {
+            it.copy(
+                avatarLocalUri = null,
+                uploadedAvatarUrl = null,
+                avatarUploadProgress = null,
+                infoMessage = null,
+                errorMessage = null
+            )
+        }
+    }
+
     fun saveProfile(onComplete: () -> Unit) {
         val state = _uiState.value
         val validationError = InputValidator.validateDisplayName(state.displayName)
@@ -301,7 +342,8 @@ class AuthViewModel(
             return
         }
         val phoneE164 = state.phoneNumberInput.takeIf { it.isNotBlank() }?.let {
-            "${state.selectedCountry.dialCode}$it"
+            InputValidator.formatE164(state.selectedCountry.dialCode, it)
+                ?: "${state.selectedCountry.dialCode}${it.filter { ch -> ch.isDigit() }}"
         }
 
         viewModelScope.launch {

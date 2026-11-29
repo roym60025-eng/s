@@ -3,8 +3,10 @@ package com.example.data.repository
 import com.example.domain.model.GroupChat
 import com.example.domain.model.GroupMessage
 import com.example.domain.model.MessageType
+import com.example.messaging.DeliveryStatusPolicy
 import com.example.security.InputValidator
 import com.example.security.OperationType
+import com.example.security.awaitQueuedWrite
 import com.example.security.handleFirestoreError
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
@@ -13,7 +15,7 @@ import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
-import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.MetadataChanges
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
@@ -28,7 +30,8 @@ import kotlinx.coroutines.tasks.await
 
 class GroupRepository(
     private val db: FirebaseFirestore,
-    private val auth: FirebaseAuth = Firebase.auth
+    private val auth: FirebaseAuth = Firebase.auth,
+    private val isOnline: () -> Boolean = { true }
 ) {
     private fun requireUserId(): String =
         auth.currentUser?.uid
@@ -40,7 +43,7 @@ class GroupRepository(
         emitAll(
             db.collection(path)
                 .whereArrayContains("memberIds", uid)
-                .snapshots()
+                .snapshots(MetadataChanges.INCLUDE)
                 .map { snap ->
                     snap.toObjects(GroupChat::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                         .sortedByDescending { it.lastMessageTime?.toDate()?.time ?: it.createdAt?.toDate()?.time ?: 0L }
@@ -64,7 +67,7 @@ class GroupRepository(
         val path = "groups/$groupId"
         emitAll(
             db.collection("groups").document(groupId)
-                .snapshots()
+                .snapshots(MetadataChanges.INCLUDE)
                 .map { it.toObject(GroupChat::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
                 .catch { error ->
                     val firestoreError = generateSequence(error) { it.cause }
@@ -86,9 +89,12 @@ class GroupRepository(
         emitAll(
             db.collection("groups").document(groupId).collection("messages")
                 .whereArrayContains("memberIds", uid)
-                .snapshots()
+                .snapshots(MetadataChanges.INCLUDE)
                 .map { snap ->
-                    snap.toObjects(GroupMessage::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    snap.documents.mapNotNull { doc ->
+                        doc.toObject(GroupMessage::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                            ?.copy(pendingSync = doc.metadata.hasPendingWrites())
+                    }
                         .sortedBy { it.timestamp?.toDate()?.time ?: Long.MAX_VALUE }
                         .takeLast(pageSize.toInt().coerceAtLeast(1))
                 }
@@ -181,11 +187,10 @@ class GroupRepository(
                 "replyToText" to replyTo?.text?.take(300),
                 "replyToSender" to replyTo?.senderName?.take(80),
                 "reactions" to emptyMap<String, String>(),
+                "readBy" to emptyList<String>(),
                 "timestamp" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
-            ref.set(payload).await()
-
             val summary = when (type) {
                 MessageType.TEXT -> cleanText.take(120)
                 MessageType.IMAGE -> "Photo"
@@ -194,15 +199,24 @@ class GroupRepository(
                 MessageType.AUDIO -> "Audio"
                 MessageType.VOICE -> "Voice note"
             }
-            db.collection("groups").document(groupId).update(
+
+            val batch = db.batch()
+            batch.set(ref, payload)
+            batch.update(
+                db.collection("groups").document(groupId),
                 mapOf(
                     "lastMessage" to summary,
                     "lastMessageSenderName" to senderName.take(80),
                     "lastMessageTime" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-            ).await()
-            Result.success(Unit)
+            )
+            awaitQueuedWrite(
+                task = batch.commit(),
+                operationType = OperationType.CREATE,
+                path = path,
+                isOnline = isOnline()
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -215,11 +229,62 @@ class GroupRepository(
         val path = "groups/$groupId/messages/${message.id}"
         return try {
             val uid = requireUserId()
-            val updated = message.reactions.toMutableMap()
-            if (updated[uid] == emoji) updated.remove(uid) else updated[uid] = emoji
-            db.document(path).update(
-                mapOf("reactions" to updated, "updatedAt" to FieldValue.serverTimestamp())
-            ).await()
+            val reactionValue: Any = if (message.reactions[uid] == emoji) FieldValue.delete() else emoji
+            awaitQueuedWrite(
+                task = db.document(path).update(
+                    mapOf(
+                        "reactions.$uid" to reactionValue,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ),
+                operationType = OperationType.UPDATE,
+                path = path,
+                isOnline = isOnline()
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun markGroupMessagesRead(
+        groupId: String,
+        messages: List<GroupMessage>,
+        readReceiptsEnabled: Boolean = true
+    ): Result<Unit> {
+        val uid = auth.currentUser?.uid ?: return Result.success(Unit)
+        if (!readReceiptsEnabled) return Result.success(Unit)
+        val path = "groups/$groupId/messages"
+        return try {
+            val targetIds = DeliveryStatusPolicy.resolveGroupReadReceiptMessageIds(
+                messages = messages,
+                currentUserId = uid,
+                readReceiptsEnabled = true
+            )
+            if (targetIds.isNotEmpty()) {
+                targetIds.chunked(400).forEach { chunk ->
+                    val batch = db.batch()
+                    chunk.forEach { msgId ->
+                        val ref = db.collection("groups").document(groupId)
+                            .collection("messages").document(msgId)
+                        batch.update(
+                            ref,
+                            mapOf(
+                                "readBy" to FieldValue.arrayUnion(uid),
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        )
+                    }
+                    awaitQueuedWrite(
+                        task = batch.commit(),
+                        operationType = OperationType.UPDATE,
+                        path = path,
+                        isOnline = isOnline()
+                    )
+                }
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e

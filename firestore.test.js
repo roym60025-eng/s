@@ -122,6 +122,7 @@ test("Chats & Messages: participant isolation, Kotlin payload alignment, and sen
       type: "TEXT",
       text: "Hello Sonali!",
       deliveryStatus: "SENT",
+      readBy: [],
       timestamp: now,
       updatedAt: now,
     })
@@ -137,11 +138,36 @@ test("Chats & Messages: participant isolation, Kotlin payload alignment, and sen
   await assertFails(intruderDb.collection("chats").doc(chatId).get());
   await assertFails(intruderDb.collection("chats").doc(chatId).collection("messages").doc("msg_1").get());
 
-  // Sonali can update deliveryStatus/reactions, NOT message text
+  // Sonali can update deliveryStatus/readBy/reactions (including per-user dot-notation), NOT message text
   await assertSucceeds(
     sonaliDb.collection("chats").doc(chatId).collection("messages").doc("msg_1").update({
       deliveryStatus: "READ",
+      readBy: [SONALI_UID],
       updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertSucceeds(
+    sonaliDb.collection("chats").doc(chatId).collection("messages").doc("msg_1").update({
+      [`reactions.${SONALI_UID}`]: "❤️",
+      updatedAt: new Date(Date.now() - 400),
+    })
+  );
+  await assertSucceeds(
+    manojDb.collection("chats").doc(chatId).collection("messages").doc("msg_1").update({
+      [`reactions.${MANOJ_UID}`]: "👍",
+      updatedAt: new Date(Date.now() - 300),
+    })
+  );
+  await assertFails(
+    intruderDb.collection("chats").doc(chatId).collection("messages").doc("msg_1").update({
+      readBy: [INTRUDER_UID],
+      updatedAt: new Date(Date.now() - 250),
+    })
+  );
+  await assertFails(
+    intruderDb.collection("chats").doc(chatId).collection("messages").doc("msg_1").update({
+      [`reactions.${INTRUDER_UID}`]: "🔥",
+      updatedAt: new Date(Date.now() - 200),
     })
   );
   await assertFails(
@@ -291,4 +317,126 @@ test("Statuses & Profile Photos: text/image stories and compressed inline data-U
   );
 });
 
+test("Group Video Calls: multi-member call creation, join/leave, and pairwise WebRTC signals isolation", async () => {
+  const THIRD_UID = "third_member_4";
+  const manojDb = testEnv.authenticatedContext(MANOJ_UID).firestore();
+  const sonaliDb = testEnv.authenticatedContext(SONALI_UID).firestore();
+  const thirdDb = testEnv.authenticatedContext(THIRD_UID).firestore();
+  const intruderDb = testEnv.authenticatedContext(INTRUDER_UID).firestore();
+  const now = new Date(Date.now() - 2000);
+  const callId = "group_call_1";
+
+  // Group video call creation with 3 participants succeeds
+  await assertSucceeds(
+    manojDb.collection("calls").doc(callId).set({
+      callerId: MANOJ_UID,
+      callerName: "Manoj",
+      receiverId: "group_1",
+      receiverName: "Family Group",
+      participantIds: [MANOJ_UID, SONALI_UID, THIRD_UID],
+      activeParticipantIds: [MANOJ_UID],
+      groupCall: true,
+      groupId: "group_1",
+      groupName: "Family Group",
+      callType: "VIDEO",
+      status: "RINGING",
+      startedAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Sonali joins activeParticipantIds and transitions RINGING -> ACCEPTED
+  await assertSucceeds(
+    sonaliDb.collection("calls").doc(callId).update({
+      status: "ACCEPTED",
+      activeParticipantIds: [MANOJ_UID, SONALI_UID],
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Third member can also join and read the call session
+  await assertSucceeds(
+    thirdDb.collection("calls").doc(callId).update({
+      activeParticipantIds: [MANOJ_UID, SONALI_UID, THIRD_UID],
+      updatedAt: new Date(Date.now() - 300),
+    })
+  );
+  await assertFails(intruderDb.collection("calls").doc(callId).get());
+
+  // Pairwise signal document between Manoj and Sonali
+  const pairId = [MANOJ_UID, SONALI_UID].sort().join("__");
+  await assertSucceeds(manojDb.collection("calls").doc(callId).collection("signals").doc(pairId).get());
+  await assertSucceeds(
+    manojDb.collection("calls").doc(callId).collection("signals").doc(pairId).set({
+      callId,
+      participantIds: [MANOJ_UID, SONALI_UID].sort(),
+      callerId: MANOJ_UID,
+      offerSdp: "v=0...",
+      callerCandidates: ["cand1"],
+      receiverCandidates: [],
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Sonali can update answer & receiverCandidates; third member & intruder cannot read pairwise signal
+  await assertSucceeds(
+    sonaliDb.collection("calls").doc(callId).collection("signals").doc(pairId).update({
+      answerSdp: "v=0-ans...",
+      receiverCandidates: ["cand2"],
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+  await assertFails(thirdDb.collection("calls").doc(callId).collection("signals").doc(pairId).get());
+  await assertFails(intruderDb.collection("calls").doc(callId).collection("signals").doc(pairId).get());
+});
+
+test("Groups & Group Messages: readBy receipts and reactions for members only", async () => {
+  const manojDb = testEnv.authenticatedContext(MANOJ_UID).firestore();
+  const sonaliDb = testEnv.authenticatedContext(SONALI_UID).firestore();
+  const intruderDb = testEnv.authenticatedContext(INTRUDER_UID).firestore();
+  const now = new Date(Date.now() - 2000);
+  const groupId = "group_read_1";
+
+  await assertSucceeds(
+    manojDb.collection("groups").doc(groupId).set({
+      name: "Family",
+      memberIds: [MANOJ_UID, SONALI_UID],
+      adminIds: [MANOJ_UID],
+      createdBy: MANOJ_UID,
+      lastMessage: "Group created",
+      mutedBy: [],
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  await assertSucceeds(
+    manojDb.collection("groups").doc(groupId).collection("messages").doc("gmsg_1").set({
+      groupId,
+      senderId: MANOJ_UID,
+      senderName: "Manoj",
+      memberIds: [MANOJ_UID, SONALI_UID],
+      type: "TEXT",
+      text: "Hello group!",
+      reactions: {},
+      readBy: [],
+      timestamp: now,
+      updatedAt: now,
+    })
+  );
+
+  await assertSucceeds(
+    sonaliDb.collection("groups").doc(groupId).collection("messages").doc("gmsg_1").update({
+      readBy: [SONALI_UID],
+      updatedAt: new Date(Date.now() - 400),
+    })
+  );
+  await assertFails(
+    intruderDb.collection("groups").doc(groupId).collection("messages").doc("gmsg_1").update({
+      readBy: [INTRUDER_UID],
+      updatedAt: new Date(Date.now() - 300),
+    })
+  );
+});
 

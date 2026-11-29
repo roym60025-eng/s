@@ -8,6 +8,9 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.RingtoneManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -70,7 +73,7 @@ class ManojSonaliMessagingService : FirebaseMessagingService() {
     companion object {
         const val CHANNEL_MESSAGES = "channel_messages"
         const val CHANNEL_GROUPS = "channel_groups"
-        const val CHANNEL_CALLS = "channel_calls"
+        const val CHANNEL_CALLS = "channel_calls_v2"
 
         const val EXTRA_NAV_TYPE = "extra_nav_type"
         const val EXTRA_NAV_ID = "extra_nav_id"
@@ -78,9 +81,26 @@ class ManojSonaliMessagingService : FirebaseMessagingService() {
         private const val GROUP_KEY_MESSAGES = "com.example.notifications.GROUP_MESSAGES"
         private val notificationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+        fun cancelCallNotification(context: Context, callId: String) {
+            if (callId.isBlank()) return
+            val notificationId = "call:$callId".hashCode()
+            runCatching {
+                NotificationManagerCompat.from(context).cancel(notificationId)
+            }
+        }
+
         fun createChannels(context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                runCatching { manager.deleteNotificationChannel("channel_calls") }
+                val ringtoneUri = RingtoneManager.getActualDefaultRingtoneUri(context, RingtoneManager.TYPE_RINGTONE)
+                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                val ringtoneAttributes = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+
                 val channels = listOf(
                     NotificationChannel(
                         CHANNEL_MESSAGES,
@@ -109,10 +129,12 @@ class ManojSonaliMessagingService : FirebaseMessagingService() {
                         "Voice & Video Calls",
                         NotificationManager.IMPORTANCE_HIGH
                     ).apply {
-                        description = "Priority incoming and missed call alerts"
+                        description = "Priority incoming and missed call alerts with ringtone"
                         enableLights(true)
                         lightColor = NotificationBitmapHelper.BRAND_ROSE
                         enableVibration(true)
+                        vibrationPattern = longArrayOf(0L, 650L, 950L)
+                        setSound(ringtoneUri, ringtoneAttributes)
                         lockscreenVisibility = Notification.VISIBILITY_PUBLIC
                     }
                 )
@@ -153,7 +175,8 @@ class ManojSonaliMessagingService : FirebaseMessagingService() {
             targetId: String? = null,
             senderPhotoUrl: String? = null,
             senderName: String? = null,
-            isVideoCall: Boolean = false
+            isVideoCall: Boolean = false,
+            silent: Boolean = false
         ) {
             createChannels(context)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -209,11 +232,23 @@ class ManojSonaliMessagingService : FirebaseMessagingService() {
                     if (type == "missed_call") NotificationBitmapHelper.BRAND_ROSE
                     else NotificationBitmapHelper.BRAND_EMERALD
                 )
-                .setDefaults(NotificationCompat.DEFAULT_ALL)
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setPriority(if (type == "call") NotificationCompat.PRIORITY_MAX else NotificationCompat.PRIORITY_HIGH)
                 .setContentIntent(openPendingIntent)
                 .setWhen(System.currentTimeMillis())
                 .setShowWhen(true)
+
+            if (silent) {
+                builder.setSilent(true)
+            } else if (type == "call") {
+                val ringtoneUri = RingtoneManager.getActualDefaultRingtoneUri(context, RingtoneManager.TYPE_RINGTONE)
+                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                if (ringtoneUri != null) {
+                    builder.setSound(ringtoneUri, AudioManager.STREAM_RING)
+                }
+                builder.setVibrate(longArrayOf(0L, 650L, 950L))
+            } else {
+                builder.setDefaults(NotificationCompat.DEFAULT_ALL)
+            }
 
             when (type) {
                 "call" -> {
@@ -381,7 +416,12 @@ class ManojSonaliMessagingService : FirebaseMessagingService() {
             }
 
             runCatching {
-                NotificationManagerCompat.from(context).notify(notificationId, builder.build())
+                val builtNotification = builder.build().apply {
+                    if (type == "call") {
+                        flags = flags or Notification.FLAG_INSISTENT
+                    }
+                }
+                NotificationManagerCompat.from(context).notify(notificationId, builtNotification)
             }
         }
 

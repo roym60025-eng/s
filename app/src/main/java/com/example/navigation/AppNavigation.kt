@@ -47,8 +47,6 @@ import com.example.groups.GroupsViewModel
 import com.example.messaging.ChatDetailScreen
 import com.example.messaging.ChatDetailViewModel
 import com.example.notifications.BackgroundNotificationService
-import com.example.photos.GooglePhotosTabScreen
-import com.example.photos.GooglePhotosViewModel
 import com.example.presentation.components.BrandedSplashScreen
 import com.example.presentation.home.HomeScreen
 import com.example.presentation.home.HomeViewModel
@@ -271,18 +269,6 @@ private fun AuthenticatedShell(
         }
     )
 
-    val googlePhotosViewModel: GooglePhotosViewModel = viewModel(
-        key = "gphotos_$currentUserId",
-        factory = viewModelFactory {
-            initializer {
-                GooglePhotosViewModel(
-                    photosRepository = container.googlePhotosRepository,
-                    preferencesDataStore = container.preferencesDataStore
-                )
-            }
-        }
-    )
-
     val callsViewModel: CallsViewModel = viewModel(
         key = "calls_$currentUserId",
         factory = viewModelFactory {
@@ -291,7 +277,9 @@ private fun AuthenticatedShell(
                     currentUserId = currentUserId,
                     authRepository = container.authAndUserRepository,
                     callRepository = container.callRepository,
-                    webRtcCallManager = container.webRtcCallManager
+                    webRtcCallManager = container.webRtcCallManager,
+                    groupCallWebRtcController = container.groupCallWebRtcController,
+                    callRingtoneController = container.callRingtoneController
                 )
             }
         }
@@ -326,6 +314,16 @@ private fun AuthenticatedShell(
 
     val incomingCall by homeViewModel.incomingCall.collectAsStateWithLifecycle()
 
+    LaunchedEffect(incomingCall?.id, incomingCall?.status) {
+        val activeIncoming = incomingCall
+        val currentRoute = navController.currentBackStackEntry?.destination?.route
+        if (activeIncoming != null && currentRoute != Routes.ACTIVE_CALL) {
+            callsViewModel.startIncomingRingtone(activeIncoming.id)
+        } else if (activeIncoming == null && currentRoute != Routes.ACTIVE_CALL) {
+            callsViewModel.stopIncomingRingtone()
+        }
+    }
+
     Box(modifier = Modifier.fillMaxSize()) {
         NavHost(navController = navController, startDestination = Routes.HOME) {
             composable(Routes.HOME) {
@@ -348,13 +346,8 @@ private fun AuthenticatedShell(
                             navController.navigate(Routes.activeCall(callId))
                         }
                     },
-                    photosTabContent = { query ->
-                        GooglePhotosTabScreen(
-                            viewModel = googlePhotosViewModel,
-                            searchQuery = query
-                        )
-                    },
                     callsTabContent = { callsState, usersMap ->
+                        val groupsUiState by homeViewModel.groupsState.collectAsStateWithLifecycle()
                         CallHistoryTabContent(
                             currentUserId = currentUserId,
                             callsState = callsState,
@@ -367,6 +360,18 @@ private fun AuthenticatedShell(
                             onStartVideoCall = { peer ->
                                 callsViewModel.startOutgoingCall(peer, CallType.VIDEO) { callId ->
                                     navController.navigate(Routes.activeCall(callId))
+                                }
+                            },
+                            onStartOrJoinGroupCall = { groupId, callType ->
+                                val group = (groupsUiState as? com.example.domain.model.UiState.Success)
+                                    ?.data
+                                    ?.firstOrNull { it.id == groupId }
+                                if (group != null) {
+                                    callsViewModel.startOrJoinGroupCall(group, callType) { callId ->
+                                        navController.navigate(Routes.activeCall(callId))
+                                    }
+                                } else {
+                                    navController.navigate(Routes.groupChat(groupId))
                                 }
                             }
                         )
@@ -438,11 +443,30 @@ private fun AuthenticatedShell(
                 arguments = listOf(navArgument("groupId") { type = NavType.StringType })
             ) { entry ->
                 val groupId = entry.arguments?.getString("groupId").orEmpty()
+                val activeGroupCall by remember(groupId) {
+                    callsViewModel.observeActiveGroupCall(groupId)
+                }.collectAsStateWithLifecycle()
+
                 GroupChatScreen(
                     groupId = groupId,
                     viewModel = groupsViewModel,
                     onBack = { navController.popBackStack() },
-                    onOpenInfo = { navController.navigate(Routes.groupInfo(groupId)) }
+                    onOpenInfo = { navController.navigate(Routes.groupInfo(groupId)) },
+                    activeGroupCall = activeGroupCall,
+                    onStartGroupVideoCall = { group ->
+                        callsViewModel.startOrJoinGroupCall(group, CallType.VIDEO) { callId ->
+                            navController.navigate(Routes.activeCall(callId))
+                        }
+                    },
+                    onStartGroupVoiceCall = { group ->
+                        callsViewModel.startOrJoinGroupCall(group, CallType.VOICE) { callId ->
+                            navController.navigate(Routes.activeCall(callId))
+                        }
+                    },
+                    onJoinGroupCall = { callId ->
+                        callsViewModel.stopIncomingRingtone(callId)
+                        navController.navigate(Routes.activeCall(callId))
+                    }
                 )
             }
 
@@ -457,6 +481,16 @@ private fun AuthenticatedShell(
                     onBack = { navController.popBackStack() },
                     onExitedGroup = {
                         navController.popBackStack(Routes.HOME, inclusive = false)
+                    },
+                    onStartGroupVideoCall = { group ->
+                        callsViewModel.startOrJoinGroupCall(group, CallType.VIDEO) { callId ->
+                            navController.navigate(Routes.activeCall(callId))
+                        }
+                    },
+                    onStartGroupVoiceCall = { group ->
+                        callsViewModel.startOrJoinGroupCall(group, CallType.VOICE) { callId ->
+                            navController.navigate(Routes.activeCall(callId))
+                        }
                     }
                 )
             }
@@ -539,10 +573,11 @@ private fun AuthenticatedShell(
                     IncomingCallBanner(
                         call = call,
                         onAccept = {
+                            callsViewModel.stopIncomingRingtone(call.id)
                             navController.navigate(Routes.activeCall(call.id))
                         },
                         onDecline = {
-                            callsViewModel.rejectCall(call.id)
+                            callsViewModel.rejectCall(call.id, isGroupCall = call.groupCall)
                         }
                     )
                 }

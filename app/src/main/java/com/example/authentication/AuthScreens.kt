@@ -2,9 +2,6 @@ package com.example.authentication
 
 import android.app.Activity
 import android.net.Uri
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -126,6 +123,7 @@ fun AuthFlowRoot(
                     onPhoneChanged = viewModel::onPhoneNumberChanged,
                     onCountrySelected = viewModel::selectCountry,
                     onPickAvatar = viewModel::uploadAvatar,
+                    onRemoveAvatar = viewModel::removeAvatar,
                     onCompleteProfile = { viewModel.saveProfile(onComplete = onAuthenticated) }
                 )
             }
@@ -285,7 +283,7 @@ private fun WelcomeScreen(
                                 horizontalAlignment = Alignment.Start
                             ) {
                                 Text(
-                                    text = "Sign in to continue",
+                                    text = "Welcome, everyone",
                                     style = MaterialTheme.typography.headlineSmall.copy(
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 24.sp
@@ -294,7 +292,7 @@ private fun WelcomeScreen(
                                 )
                                 Spacer(modifier = Modifier.height(6.dp))
                                 Text(
-                                    text = "Use your Google account for fast, secure access to your chats, voice notes, and calls.",
+                                    text = "Anyone with a Google account can sign in immediately, discover friends, send voice notes, and make HD calls.",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -317,8 +315,8 @@ private fun WelcomeScreen(
                                         LoginHighlightRow(
                                             icon = Icons.Default.Bolt,
                                             tint = palette.accentColor,
-                                            title = "One-tap Google sign-in",
-                                            subtitle = "Get started immediately without waiting for SMS codes."
+                                            title = "Open for anyone",
+                                            subtitle = "Sign in with any Google account in one tap — no invite or phone OTP needed."
                                         )
                                         HorizontalDivider(
                                             color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
@@ -326,8 +324,8 @@ private fun WelcomeScreen(
                                         LoginHighlightRow(
                                             icon = Icons.Default.Shield,
                                             tint = palette.accentColor,
-                                            title = "Private cloud sync",
-                                            subtitle = "Messages, voice messages, and profile stay backed up."
+                                            title = "Connect & share easily",
+                                            subtitle = "Chat 1-to-1 or in groups, sync across devices, and share the app APK directly with friends."
                                         )
                                     }
                                 }
@@ -439,7 +437,7 @@ private fun WelcomeScreen(
             title = { Text("Terms & Privacy Policy") },
             text = {
                 Text(
-                    "Manoj & Sonali securely authenticates your account using Google Sign-In via Firebase Authentication and syncs your chats, voice notes, calls, statuses, and profile privately under per-user security rules."
+                    "Manoj & Sonali lets anyone sign in with their Google account via Firebase Authentication and syncs chats, group messages, voice notes, calls, and profile details under per-user security rules."
                 )
             },
             confirmButton = {
@@ -578,14 +576,18 @@ private fun CreateProfileScreen(
     onPhoneChanged: (String) -> Unit,
     onCountrySelected: (CountryCode) -> Unit,
     onPickAvatar: (Uri) -> Unit,
+    onRemoveAvatar: () -> Unit,
     onCompleteProfile: () -> Unit
 ) {
     var showCountryPicker by remember { mutableStateOf(false) }
-    val photoPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) onPickAvatar(uri)
-    }
+    val previewModel: Any? = state.avatarLocalUri ?: state.uploadedAvatarUrl?.takeIf { it.isNotBlank() }
+    val photoController = com.example.profile.rememberProfilePhotoFlowController(
+        hasExistingPhoto = previewModel != null,
+        photoModel = previewModel,
+        displayName = state.displayName.ifBlank { "Member" },
+        onPhotoReady = onPickAvatar,
+        onRemovePhoto = onRemoveAvatar
+    )
     val palette = AppThemeTokens.current
 
     Box(
@@ -610,14 +612,14 @@ private fun CreateProfileScreen(
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Text(
-                            text = "Complete your profile",
+                            text = "Set up your profile",
                             style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
                             color = Color.White,
                             textAlign = TextAlign.Center
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = "Choose how Manoj & Sonali contacts see you.",
+                            text = "Anyone can find and chat with you using your name, QR code, or optional phone number.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = Color.White.copy(alpha = 0.85f),
                             textAlign = TextAlign.Center
@@ -652,15 +654,10 @@ private fun CreateProfileScreen(
                                         color = palette.accentColor,
                                         shape = CircleShape
                                     )
-                                    .clickable {
-                                        photoPickerLauncher.launch(
-                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                        )
-                                    }
+                                    .clickable { photoController.openPhotoOptions() }
                                     .testTag("pick_profile_avatar"),
                                 contentAlignment = Alignment.Center
                             ) {
-                                val previewModel: Any? = state.avatarLocalUri ?: state.uploadedAvatarUrl
                                 if (previewModel != null) {
                                     AsyncImage(
                                         model = previewModel,
@@ -693,24 +690,25 @@ private fun CreateProfileScreen(
                             Box(
                                 modifier = Modifier
                                     .align(Alignment.BottomEnd)
-                                    .size(34.dp)
+                                    .size(36.dp)
                                     .clip(CircleShape)
                                     .background(palette.buttonColor)
-                                    .border(2.dp, MaterialTheme.colorScheme.background, CircleShape),
+                                    .border(2.dp, MaterialTheme.colorScheme.background, CircleShape)
+                                    .clickable { photoController.openPhotoOptions() },
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.CameraAlt,
-                                    contentDescription = null,
+                                    contentDescription = "Change profile photo",
                                     tint = Color.White,
-                                    modifier = Modifier.size(16.dp)
+                                    modifier = Modifier.size(17.dp)
                                 )
                             }
                         }
 
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
-                            text = "Tap to upload profile photo",
+                            text = if (previewModel != null) "Tap to change or remove photo" else "Tap to add profile photo",
                             style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
                             color = palette.accentColor
                         )

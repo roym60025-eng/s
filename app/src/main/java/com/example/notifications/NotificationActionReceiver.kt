@@ -10,6 +10,7 @@ import com.example.ManojSonaliApp
 import com.example.R
 import com.example.domain.model.CallStatus
 import com.example.domain.model.MessageType
+import com.example.domain.model.UserPrivateSettings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -84,7 +85,19 @@ class NotificationActionReceiver : BroadcastReceiver() {
                                             type = MessageType.TEXT,
                                             text = replyText
                                         )
-                                        container.chatRepository.markChatRead(targetId, emptyList())
+                                        val readReceiptsEnabled = runCatching {
+                                            container.firestore
+                                                .collection("users").document(uid)
+                                                .collection("private").document("settings")
+                                                .get().await()
+                                                .toObject(UserPrivateSettings::class.java)
+                                                ?.readReceiptsEnabled
+                                        }.getOrNull() ?: true
+                                        container.chatRepository.markChatRead(
+                                            chatId = targetId,
+                                            messages = emptyList(),
+                                            sendReadReceipt = readReceiptsEnabled
+                                        )
                                     }
                                 }
 
@@ -108,7 +121,24 @@ class NotificationActionReceiver : BroadcastReceiver() {
 
                     ACTION_MARK_READ -> {
                         if (targetType == "chat" && targetId.isNotBlank()) {
-                            container.chatRepository.markChatRead(targetId, emptyList())
+                            val uid = container.auth.currentUser?.uid
+                            val readReceiptsEnabled = if (uid != null) {
+                                runCatching {
+                                    container.firestore
+                                        .collection("users").document(uid)
+                                        .collection("private").document("settings")
+                                        .get().await()
+                                        .toObject(UserPrivateSettings::class.java)
+                                        ?.readReceiptsEnabled
+                                }.getOrNull() ?: true
+                            } else {
+                                true
+                            }
+                            container.chatRepository.markChatRead(
+                                chatId = targetId,
+                                messages = emptyList(),
+                                sendReadReceipt = readReceiptsEnabled
+                            )
                         }
                         if (notificationId != 0) {
                             NotificationManagerCompat.from(context).cancel(notificationId)
@@ -116,8 +146,15 @@ class NotificationActionReceiver : BroadcastReceiver() {
                     }
 
                     ACTION_DECLINE_CALL -> {
+                        container.callRingtoneController.stopRinging(targetId.ifBlank { null })
                         if (targetId.isNotBlank()) {
-                            container.callRepository.updateCallStatus(targetId, CallStatus.REJECTED)
+                            val isGroupCall = runCatching {
+                                container.firestore.collection("calls").document(targetId)
+                                    .get().await().getBoolean("groupCall") == true
+                            }.getOrDefault(false)
+                            if (!isGroupCall) {
+                                container.callRepository.updateCallStatus(targetId, CallStatus.REJECTED)
+                            }
                         }
                         if (notificationId != 0) {
                             NotificationManagerCompat.from(context).cancel(notificationId)

@@ -51,40 +51,42 @@ class IncomingMessageSyncWorker(
             }
             var newestMs = lastNotifiedMs
 
-            if (allowMessages) {
-                val chatSnaps = container.firestore
-                    .collection("chats")
-                    .whereArrayContains("participantIds", uid)
-                    .get()
-                    .await()
-                val rooms = chatSnaps.toObjects(ChatRoom::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                rooms.forEach { room ->
-                    val msgTimeMs = room.lastMessageTime?.toDate()?.time ?: 0L
-                    val unread = room.unreadFor(uid)
-                    val peerId = room.peerId(uid)
-                    if (unread > 0 &&
-                        room.lastMessage.isNotBlank() &&
-                        room.lastMessageSenderId != uid &&
-                        uid !in room.mutedBy &&
-                        peerId !in blocked &&
-                        msgTimeMs > lastNotifiedMs
-                    ) {
-                        val peerProfile = container.authAndUserRepository.getUserProfileOnce(peerId)
-                        val senderName = peerProfile?.displayName
-                            ?.takeIf { it.isNotBlank() }
-                            ?: "New message"
-                        ManojSonaliMessagingService.showNotificationAsync(
-                            context = applicationContext,
-                            type = "message",
-                            title = senderName,
-                            body = room.lastMessage,
-                            targetId = room.id,
-                            senderPhotoUrl = peerProfile?.photoUrl,
-                            senderName = senderName
-                        )
-                        if (msgTimeMs > newestMs) {
-                            newestMs = msgTimeMs
-                        }
+            val chatSnaps = container.firestore
+                .collection("chats")
+                .whereArrayContains("participantIds", uid)
+                .get()
+                .await()
+            val rooms = chatSnaps.toObjects(ChatRoom::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            rooms.forEach { room ->
+                val msgTimeMs = room.lastMessageTime?.toDate()?.time ?: 0L
+                val unread = room.unreadFor(uid)
+                val peerId = room.peerId(uid)
+                if (unread > 0 && room.lastMessageSenderId != uid) {
+                    container.chatRepository.markChatDelivered(room.id)
+                }
+                if (allowMessages &&
+                    unread > 0 &&
+                    room.lastMessage.isNotBlank() &&
+                    room.lastMessageSenderId != uid &&
+                    uid !in room.mutedBy &&
+                    peerId !in blocked &&
+                    msgTimeMs > lastNotifiedMs
+                ) {
+                    val peerProfile = container.authAndUserRepository.getUserProfileOnce(peerId)
+                    val senderName = peerProfile?.displayName
+                        ?.takeIf { it.isNotBlank() }
+                        ?: "New message"
+                    ManojSonaliMessagingService.showNotificationAsync(
+                        context = applicationContext,
+                        type = "message",
+                        title = senderName,
+                        body = room.lastMessage,
+                        targetId = room.id,
+                        senderPhotoUrl = peerProfile?.photoUrl,
+                        senderName = senderName
+                    )
+                    if (msgTimeMs > newestMs) {
+                        newestMs = msgTimeMs
                     }
                 }
             }

@@ -3,6 +3,7 @@ package com.example.domain.model
 import androidx.annotation.Keep
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentId
+import com.google.firebase.firestore.Exclude
 import com.google.firebase.firestore.IgnoreExtraProperties
 import com.google.firebase.firestore.ServerTimestamp
 
@@ -175,14 +176,24 @@ data class ChatMessage(
     val replyToSender: String? = null,
     val forwarded: Boolean = false,
     val deliveryStatus: String = DeliveryStatus.SENT.name,
+    val readBy: List<String> = emptyList(),
     val reactions: Map<String, String> = emptyMap(),
     val editedAt: Timestamp? = null,
     val deletedAt: Timestamp? = null,
     @ServerTimestamp val timestamp: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    @ServerTimestamp val updatedAt: Timestamp? = null,
+    @get:Exclude val pendingSync: Boolean = false
 ) {
+    @get:Exclude
     val messageType: MessageType get() = MessageType.fromRaw(type)
-    val status: DeliveryStatus get() = DeliveryStatus.fromRaw(deliveryStatus)
+    @get:Exclude
+    val status: DeliveryStatus
+        get() = if (readBy.any { it.isNotBlank() && it != senderId }) {
+            DeliveryStatus.READ
+        } else {
+            DeliveryStatus.fromRaw(deliveryStatus)
+        }
+    @get:Exclude
     val isDeleted: Boolean get() = deletedAt != null
 }
 
@@ -222,12 +233,23 @@ data class GroupMessage(
     val replyToText: String? = null,
     val replyToSender: String? = null,
     val reactions: Map<String, String> = emptyMap(),
+    val readBy: List<String> = emptyList(),
     val editedAt: Timestamp? = null,
     val deletedAt: Timestamp? = null,
     @ServerTimestamp val timestamp: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    @ServerTimestamp val updatedAt: Timestamp? = null,
+    @get:Exclude val pendingSync: Boolean = false
 ) {
+    @get:Exclude
     val messageType: MessageType get() = MessageType.fromRaw(type)
+    @get:Exclude
+    val status: DeliveryStatus
+        get() = if (readBy.any { it.isNotBlank() && it != senderId }) {
+            DeliveryStatus.READ
+        } else {
+            DeliveryStatus.SENT
+        }
+    @get:Exclude
     val isDeleted: Boolean get() = deletedAt != null
 }
 
@@ -269,6 +291,10 @@ data class CallSession(
     val answerSdp: String? = null,
     val callerCandidates: List<String> = emptyList(),
     val receiverCandidates: List<String> = emptyList(),
+    val groupCall: Boolean = false,
+    val groupId: String? = null,
+    val groupName: String? = null,
+    val activeParticipantIds: List<String> = emptyList(),
     @ServerTimestamp val startedAt: Timestamp? = null,
     val endedAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
@@ -276,6 +302,21 @@ data class CallSession(
     val typeEnum: CallType get() = CallType.fromRaw(callType)
     val statusEnum: CallStatus get() = CallStatus.fromRaw(status)
 }
+
+@Keep
+@IgnoreExtraProperties
+data class GroupCallSignal(
+    @DocumentId val id: String = "",
+    val callId: String = "",
+    val participantIds: List<String> = emptyList(),
+    val callerId: String = "",
+    val offerSdp: String? = null,
+    val answerSdp: String? = null,
+    val callerCandidates: List<String> = emptyList(),
+    val receiverCandidates: List<String> = emptyList(),
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
 
 @Keep
 @IgnoreExtraProperties

@@ -11,23 +11,25 @@ import com.example.domain.model.ChatMessage
 import com.example.domain.model.ChatRoom
 import com.example.domain.model.MessageType
 import com.example.domain.model.UiState
+import com.example.domain.model.UserPrivateSettings
 import com.example.domain.model.UserProfile
 import com.example.security.unwrapFirestoreError
 import com.example.utils.VoicePlaybackState
 import com.example.utils.VoiceRecorderPlayer
 import com.example.utils.VoiceRecordingState
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -44,11 +46,15 @@ class ChatDetailViewModel(
 
     val chatRoom: StateFlow<ChatRoom?> = chatRepository.observeChatRoom(chatId)
         .catch { unwrapFirestoreError(it); emit(null) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), null)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     val currentUser: StateFlow<UserProfile?> = authRepository.observeUserProfile(currentUserId)
         .catch { unwrapFirestoreError(it); emit(null) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), null)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    val privateSettings: StateFlow<UserPrivateSettings?> = authRepository.observePrivateSettings(currentUserId)
+        .catch { unwrapFirestoreError(it); emit(null) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     val peerUser: StateFlow<UserProfile?> = chatRoom
         .flatMapLatest { room ->
@@ -89,21 +95,33 @@ class ChatDetailViewModel(
     private val _uploadProgress = MutableStateFlow<Float?>(null)
     val uploadProgress: StateFlow<Float?> = _uploadProgress.asStateFlow()
 
+    private val _uploadingPreviewUri = MutableStateFlow<Uri?>(null)
+    val uploadingPreviewUri: StateFlow<Uri?> = _uploadingPreviewUri.asStateFlow()
+
     private val _actionError = MutableStateFlow<String?>(null)
     val actionError: StateFlow<String?> = _actionError.asStateFlow()
 
-    private var typingDebounceJob: Job? = null
+    private val typingController = TypingIndicatorController(
+        scope = viewModelScope,
+        onSetTyping = { isTyping -> chatRepository.setTyping(chatId, isTyping) }
+    )
+
+    val isPeerTyping: StateFlow<Boolean> = typingController.observePeerTyping(
+        chatRoom.map { room ->
+            PeerTypingSignal(
+                isPresent = room?.typingUserIds?.any { it != currentUserId } == true,
+                updatedAtMs = room?.updatedAt?.toDate()?.time ?: 0L
+            )
+        }
+    ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), false)
 
     fun onComposerChanged(text: String) {
         _composerText.value = text
-        typingDebounceJob?.cancel()
-        typingDebounceJob = viewModelScope.launch {
-            chatRepository.setTyping(chatId, text.isNotBlank())
-            if (text.isNotBlank()) {
-                delay(2500L)
-                chatRepository.setTyping(chatId, false)
-            }
-        }
+        typingController.onComposerTextChanged(text)
+    }
+
+    fun clearTyping(detached: Boolean = false) {
+        typingController.clearTyping(detached = detached)
     }
 
     fun startReply(message: ChatMessage) {
@@ -122,6 +140,7 @@ class ChatDetailViewModel(
         if (_editingMessage.value != null) {
             _editingMessage.value = null
             _composerText.value = ""
+            typingController.clearTyping()
         }
     }
 
@@ -134,8 +153,21 @@ class ChatDetailViewModel(
     }
 
     fun markMessagesAsRead(messages: List<ChatMessage>) {
+        val readReceiptsEnabled = privateSettings.value?.readReceiptsEnabled ?: true
+        val chatUnread = chatRoom.value?.unreadFor(currentUserId)
+        val targets = DeliveryStatusPolicy.resolveOpenChatReceiptUpdates(
+            messages = messages,
+            currentUserId = currentUserId,
+            readReceiptsEnabled = readReceiptsEnabled
+        )
+        if (targets.isEmpty() && chatUnread == 0) return
         viewModelScope.launch {
-            chatRepository.markChatRead(chatId, messages)
+            chatRepository.markChatRead(
+                chatId = chatId,
+                messages = messages,
+                sendReadReceipt = readReceiptsEnabled,
+                chatUnreadCount = chatUnread
+            )
         }
     }
 
@@ -144,6 +176,7 @@ class ChatDetailViewModel(
         if (text.isEmpty()) return
         val editTarget = _editingMessage.value
         if (editTarget != null) {
+            typingController.clearTyping()
             viewModelScope.launch {
                 chatRepository.editMessage(chatId, editTarget.id, text).onFailure {
                     _actionError.value = it.localizedMessage ?: "Failed to edit message"
@@ -154,13 +187,23 @@ class ChatDetailViewModel(
             return
         }
 
-        val room = chatRoom.value ?: return
-        val senderName = currentUser.value?.displayName ?: "Me"
         val reply = _replyingTo.value
         _composerText.value = ""
         _replyingTo.value = null
+        typingController.onMessageSent()
 
         viewModelScope.launch {
+            val room = chatRoom.value ?: withTimeoutOrNull(4_000L) {
+                chatRepository.observeChatRoom(chatId).filterNotNull().first()
+            }
+            if (room == null) {
+                typingController.clearTyping(forceRemoteClear = true)
+                _actionError.value = "Chat room is still loading. Please try again."
+                return@launch
+            }
+            val senderName = currentUser.value?.displayName?.takeIf { it.isNotBlank() }
+                ?: authRepository.currentUser()?.displayName?.takeIf { it.isNotBlank() }
+                ?: "Me"
             chatRepository.sendMessage(
                 chatId = chatId,
                 participantIds = room.participantIds,
@@ -169,23 +212,38 @@ class ChatDetailViewModel(
                 text = text,
                 replyTo = reply
             ).onFailure {
+                typingController.clearTyping(forceRemoteClear = true)
                 _actionError.value = it.localizedMessage ?: "Message failed to send."
             }
         }
     }
 
     fun sendMediaUri(uri: Uri, type: MessageType, caption: String = "") {
-        val room = chatRoom.value ?: return
-        val senderName = currentUser.value?.displayName ?: "Me"
         val reply = _replyingTo.value
         _replyingTo.value = null
+        _uploadProgress.value = 0.05f
+        _uploadingPreviewUri.value = if (type == MessageType.IMAGE) uri else null
 
         viewModelScope.launch {
+            val room = chatRoom.value ?: withTimeoutOrNull(4_000L) {
+                chatRepository.observeChatRoom(chatId).filterNotNull().first()
+            }
+            if (room == null) {
+                _uploadProgress.value = null
+                _uploadingPreviewUri.value = null
+                _actionError.value = "Chat room is still loading. Please try sending again."
+                return@launch
+            }
+            val senderName = currentUser.value?.displayName?.takeIf { it.isNotBlank() }
+                ?: authRepository.currentUser()?.displayName?.takeIf { it.isNotBlank() }
+                ?: "Me"
+
             storageRepository.uploadUri(folder = "chat_media/$chatId", uri = uri).collect { progress ->
                 when (progress) {
                     is MediaUploadProgress.Uploading -> _uploadProgress.value = progress.fraction
                     is MediaUploadProgress.Completed -> {
                         _uploadProgress.value = null
+                        _uploadingPreviewUri.value = null
                         chatRepository.sendMessage(
                             chatId = chatId,
                             participantIds = room.participantIds,
@@ -197,11 +255,12 @@ class ChatDetailViewModel(
                             mediaSizeBytes = progress.sizeBytes,
                             replyTo = reply
                         ).onFailure {
-                            _actionError.value = it.localizedMessage
+                            _actionError.value = it.localizedMessage ?: "Failed to send media message."
                         }
                     }
                     is MediaUploadProgress.Failed -> {
                         _uploadProgress.value = null
+                        _uploadingPreviewUri.value = null
                         _actionError.value = progress.message
                     }
                 }
@@ -210,6 +269,7 @@ class ChatDetailViewModel(
     }
 
     fun startVoiceRecording() {
+        typingController.clearTyping()
         voiceRecorderPlayer.startRecording().onFailure {
             _actionError.value = it.localizedMessage ?: "Microphone unavailable."
         }
@@ -239,15 +299,23 @@ class ChatDetailViewModel(
     }
 
     private fun sendVoiceFile(file: File, durationMs: Long) {
-        val room = chatRoom.value
-        if (room == null) {
-            file.delete()
-            return
-        }
-        val senderName = currentUser.value?.displayName ?: "Me"
         val reply = _replyingTo.value
         _replyingTo.value = null
+        _uploadProgress.value = 0.05f
         viewModelScope.launch {
+            val room = chatRoom.value ?: withTimeoutOrNull(4_000L) {
+                chatRepository.observeChatRoom(chatId).filterNotNull().first()
+            }
+            if (room == null) {
+                _uploadProgress.value = null
+                _actionError.value = "Chat room is still loading. Please try sending again."
+                file.delete()
+                return@launch
+            }
+            val senderName = currentUser.value?.displayName?.takeIf { it.isNotBlank() }
+                ?: authRepository.currentUser()?.displayName?.takeIf { it.isNotBlank() }
+                ?: "Me"
+
             storageRepository.uploadFile("chat_media/$chatId", file, "audio/mp4").collect { progress ->
                 when (progress) {
                     is MediaUploadProgress.Uploading -> _uploadProgress.value = progress.fraction
@@ -298,7 +366,9 @@ class ChatDetailViewModel(
 
     fun toggleReaction(message: ChatMessage, emoji: String) {
         viewModelScope.launch {
-            chatRepository.toggleReaction(chatId, message, emoji)
+            chatRepository.toggleReaction(chatId, message, emoji).onFailure {
+                _actionError.value = it.localizedMessage ?: "Failed to update reaction."
+            }
         }
     }
 
@@ -341,6 +411,7 @@ class ChatDetailViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        typingController.clearTyping(detached = true)
         voiceRecorderPlayer.cancelRecording()
         voiceRecorderPlayer.stopPlayback()
     }

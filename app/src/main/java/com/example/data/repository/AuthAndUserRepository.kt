@@ -403,14 +403,22 @@ class AuthAndUserRepository(
                 profileRef.set(createMap).await()
             }
 
+            val rawPhone = phoneNumber?.takeIf { it.isNotBlank() }?.trim() ?: user.phoneNumber
+            val effectiveCountryCode = rawPhone
+                ?.let { InputValidator.matchCountryForPhone(it)?.dialCode }
+                ?: countryCode.ifBlank { "+91" }
+            val normalizedPhone = rawPhone?.let {
+                InputValidator.formatE164(effectiveCountryCode, it) ?: it.take(32)
+            }
+
             // Owner-only private PII & default settings
             val settingsRef = profileRef.collection("private").document("settings")
             path = settingsRef.path
             val existingSettings = settingsRef.get().await()
             if (existingSettings.exists()) {
                 val settingsUpdate = InputValidator.nonNullFields(
-                    "phoneNumber" to phoneNumber?.takeIf { it.isNotBlank() },
-                    "countryCode" to countryCode,
+                    "phoneNumber" to normalizedPhone,
+                    "countryCode" to effectiveCountryCode,
                     "email" to user.email,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
@@ -418,8 +426,8 @@ class AuthAndUserRepository(
             } else {
                 val settingsCreate = InputValidator.nonNullFields(
                     "uid" to uid,
-                    "phoneNumber" to (phoneNumber?.takeIf { it.isNotBlank() } ?: user.phoneNumber),
-                    "countryCode" to countryCode,
+                    "phoneNumber" to normalizedPhone,
+                    "countryCode" to effectiveCountryCode,
                     "email" to user.email,
                     "lastSeenVisible" to true,
                     "onlineVisible" to true,
@@ -436,40 +444,19 @@ class AuthAndUserRepository(
                 settingsRef.set(settingsCreate).await()
             }
 
-            // Publish exact-match phone lookup entry if a phone number is set
-            val effectivePhone = phoneNumber?.takeIf { it.isNotBlank() } ?: user.phoneNumber
-            val effectivePhoto = photoUrl?.takeIf { it.isNotBlank() }
+            // Publish exact-match phone lookup entries (canonical E.164 digits + local significant digits)
+            val effectivePhoto = (photoUrl?.takeIf { it.isNotBlank() }
                 ?: existing.getString("photoUrl")
-                ?: user.photoUrl?.toString()
-            val lookupKey = effectivePhone?.let { InputValidator.phoneLookupKey(countryCode, it) }
-            if (lookupKey != null) {
-                try {
-                    val lookupRef = db.collection("phoneLookup").document(lookupKey)
-                    val lookupSnap = lookupRef.get().await()
-                    if (!lookupSnap.exists()) {
-                        lookupRef.set(
-                            InputValidator.nonNullFields(
-                                "uid" to uid,
-                                "displayName" to cleanName,
-                                "photoUrl" to effectivePhoto,
-                                "createdAt" to FieldValue.serverTimestamp(),
-                                "updatedAt" to FieldValue.serverTimestamp()
-                            )
-                        ).await()
-                    } else if (lookupSnap.getString("uid") == uid) {
-                        lookupRef.update(
-                            InputValidator.nonNullFields(
-                                "displayName" to cleanName,
-                                "photoUrl" to effectivePhoto,
-                                "updatedAt" to FieldValue.serverTimestamp()
-                            )
-                        ).await()
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w("Auth", "Phone lookup index update skipped: ${e.message}")
-                }
+                ?: user.photoUrl?.toString())
+                ?.takeIf { it.length <= 120000 }
+            if (!normalizedPhone.isNullOrBlank()) {
+                upsertPhoneLookupEntries(
+                    uid = uid,
+                    displayName = cleanName,
+                    photoUrl = effectivePhoto,
+                    countryCode = effectiveCountryCode,
+                    phoneNumber = normalizedPhone
+                )
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -477,6 +464,149 @@ class AuthAndUserRepository(
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.WRITE, path)
             Result.failure(e)
+        }
+    }
+
+    suspend fun updateProfilePhoto(photoUrl: String?): Result<Unit> {
+        var path = "users"
+        return try {
+            val user = auth.currentUser
+                ?: return Result.failure(IllegalStateException("User not signed in."))
+            val uid = user.uid
+            val trimmed = photoUrl?.trim()?.takeIf { it.isNotBlank() }
+            if (trimmed != null && trimmed.length > 120000) {
+                return Result.failure(IllegalArgumentException("Profile photo is too large to save."))
+            }
+
+            val profileRef = db.collection("users").document(uid)
+            path = profileRef.path
+            val existing = profileRef.get().await()
+            val displayNameForLookup: String
+            if (existing.exists()) {
+                displayNameForLookup = existing.getString("displayName")
+                    ?.takeIf { it.isNotBlank() }
+                    ?: user.displayName?.takeIf { it.isNotBlank() }?.take(InputValidator.MAX_DISPLAY_NAME)
+                    ?: "Member"
+                profileRef.update(
+                    mapOf(
+                        "photoUrl" to trimmed,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            } else {
+                displayNameForLookup = user.displayName
+                    ?.takeIf { it.isNotBlank() }
+                    ?.take(InputValidator.MAX_DISPLAY_NAME)
+                    ?: "Member"
+                val createMap = InputValidator.nonNullFields(
+                    "uid" to uid,
+                    "displayName" to displayNameForLookup,
+                    "photoUrl" to trimmed,
+                    "about" to "",
+                    "online" to true,
+                    "discoverable" to true,
+                    "lastSeen" to FieldValue.serverTimestamp(),
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                profileRef.set(createMap).await()
+            }
+
+            val settingsSnap = runCatching {
+                profileRef.collection("private").document("settings").get().await()
+            }.getOrNull()
+            val phone = settingsSnap?.getString("phoneNumber")?.takeIf { it.isNotBlank() }
+                ?: user.phoneNumber?.takeIf { it.isNotBlank() }
+            val countryCode = settingsSnap?.getString("countryCode")?.takeIf { it.isNotBlank() }
+                ?: phone?.let { InputValidator.matchCountryForPhone(it)?.dialCode }
+                ?: "+91"
+
+            if (!phone.isNullOrBlank()) {
+                upsertPhoneLookupEntries(
+                    uid = uid,
+                    displayName = displayNameForLookup,
+                    photoUrl = trimmed,
+                    countryCode = countryCode,
+                    phoneNumber = phone,
+                    forcePhotoUpdate = true
+                )
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun syncPhoneLookupForCurrentUser(
+        phoneNumber: String?,
+        countryCode: String,
+        displayName: String,
+        photoUrl: String?
+    ) {
+        val uid = auth.currentUser?.uid ?: return
+        val cleanPhone = phoneNumber?.trim()?.takeIf { it.isNotBlank() } ?: return
+        val cleanName = displayName.trim().take(InputValidator.MAX_DISPLAY_NAME).ifBlank { "Member" }
+        val boundedPhoto = photoUrl?.takeIf { it.isNotBlank() && it.length <= 120000 }
+        val effectiveCode = InputValidator.matchCountryForPhone(cleanPhone)?.dialCode ?: countryCode.ifBlank { "+91" }
+        upsertPhoneLookupEntries(
+            uid = uid,
+            displayName = cleanName,
+            photoUrl = boundedPhoto,
+            countryCode = effectiveCode,
+            phoneNumber = cleanPhone
+        )
+    }
+
+    private suspend fun upsertPhoneLookupEntries(
+        uid: String,
+        displayName: String,
+        photoUrl: String?,
+        countryCode: String,
+        phoneNumber: String,
+        forcePhotoUpdate: Boolean = false
+    ) {
+        val keys = InputValidator.phoneLookupIndexKeys(countryCode, phoneNumber)
+        for (lookupKey in keys) {
+            try {
+                val lookupRef = db.collection("phoneLookup").document(lookupKey)
+                val lookupSnap = lookupRef.get().await()
+                if (!lookupSnap.exists()) {
+                    lookupRef.set(
+                        InputValidator.nonNullFields(
+                            "uid" to uid,
+                            "displayName" to displayName,
+                            "photoUrl" to photoUrl,
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).await()
+                } else if (lookupSnap.getString("uid") == uid) {
+                    val existingPhoto = lookupSnap.getString("photoUrl")
+                    val photoChanged = if (forcePhotoUpdate) {
+                        existingPhoto != photoUrl
+                    } else {
+                        photoUrl != null && existingPhoto != photoUrl
+                    }
+                    val needsUpdate = lookupSnap.getString("displayName") != displayName || photoChanged
+                    if (needsUpdate) {
+                        val updateData = mutableMapOf<String, Any?>(
+                            "displayName" to displayName,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                        if (forcePhotoUpdate || photoUrl != null) {
+                            updateData["photoUrl"] = photoUrl
+                        }
+                        lookupRef.update(updateData).await()
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("Auth", "Phone lookup index update skipped for key: ${e.message}")
+            }
         }
     }
 
@@ -638,24 +768,33 @@ class AuthAndUserRepository(
     suspend fun findUserByPhone(dialCode: String, localOrFullNumber: String): Result<UserProfile?> {
         return try {
             val uid = requireUserId()
-            val primaryKey = InputValidator.phoneLookupKey(dialCode, localOrFullNumber)
-                ?: return Result.failure(IllegalArgumentException("Enter a valid phone number."))
-            val rawDigits = localOrFullNumber.filter { it.isDigit() }
-            val keysToTry = listOfNotNull(
-                primaryKey,
-                rawDigits.takeIf { it.length in 6..15 && it != primaryKey }
-            )
+            val keysToTry = InputValidator.phoneLookupCandidateKeys(dialCode, localOrFullNumber)
+            if (keysToTry.isEmpty()) {
+                return Result.failure(IllegalArgumentException("Enter a valid phone number."))
+            }
             var foundEntry: PhoneLookupEntry? = null
+            var matchedOwnAccount = false
             for (key in keysToTry) {
                 val snap = db.collection("phoneLookup").document(key).get().await()
                 if (snap.exists()) {
-                    foundEntry = snap.toObject(PhoneLookupEntry::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                    if (foundEntry != null) break
+                    val entry = snap.toObject(PhoneLookupEntry::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    if (entry != null && entry.uid.isNotBlank()) {
+                        if (entry.uid == uid) {
+                            matchedOwnAccount = true
+                        } else {
+                            foundEntry = entry
+                            break
+                        }
+                    }
                 }
             }
-            val entry = foundEntry ?: return Result.success(null)
-            if (entry.uid == uid) {
-                return Result.failure(IllegalArgumentException("That phone number belongs to your own account."))
+            val entry = foundEntry
+            if (entry == null) {
+                return if (matchedOwnAccount) {
+                    Result.failure(IllegalArgumentException("That phone number belongs to your own account."))
+                } else {
+                    Result.success(null)
+                }
             }
             val profile = getUserProfileOnce(entry.uid) ?: UserProfile(
                 id = entry.uid,

@@ -3,4 +3,5 @@
     <cache-path name="camera_cache" path="camera/" />
     <cache-path name="voice_cache" path="voice/" />
     <cache-path name="media_cache" path="media/" />
+    <cache-path name="shared_apk" path="shared_apk/" />
 </paths>

@@ -4,8 +4,10 @@ import com.example.domain.model.ChatMessage
 import com.example.domain.model.ChatRoom
 import com.example.domain.model.DeliveryStatus
 import com.example.domain.model.MessageType
+import com.example.messaging.DeliveryStatusPolicy
 import com.example.security.InputValidator
 import com.example.security.OperationType
+import com.example.security.awaitQueuedWrite
 import com.example.security.handleFirestoreError
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
@@ -14,7 +16,8 @@ import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
-import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.MetadataChanges
+import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
@@ -26,10 +29,12 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeoutOrNull
 
 class ChatRepository(
     private val db: FirebaseFirestore,
-    private val auth: FirebaseAuth = Firebase.auth
+    private val auth: FirebaseAuth = Firebase.auth,
+    private val isOnline: () -> Boolean = { true }
 ) {
     private fun requireUserId(): String =
         auth.currentUser?.uid
@@ -46,7 +51,7 @@ class ChatRepository(
         emitAll(
             db.collection(path)
                 .whereArrayContains("participantIds", uid)
-                .snapshots()
+                .snapshots(MetadataChanges.INCLUDE)
                 .map { snap ->
                     snap.toObjects(ChatRoom::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                         .sortedWith(
@@ -73,7 +78,7 @@ class ChatRepository(
         val path = "chats/$chatId"
         emitAll(
             db.collection("chats").document(chatId)
-                .snapshots()
+                .snapshots(MetadataChanges.INCLUDE)
                 .map { it.toObject(ChatRoom::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
                 .catch { error ->
                     val firestoreError = generateSequence(error) { it.cause }
@@ -95,9 +100,12 @@ class ChatRepository(
         emitAll(
             db.collection("chats").document(chatId).collection("messages")
                 .whereArrayContains("participantIds", uid)
-                .snapshots()
+                .snapshots(MetadataChanges.INCLUDE)
                 .map { snap ->
-                    snap.toObjects(ChatMessage::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    snap.documents.mapNotNull { doc ->
+                        doc.toObject(ChatMessage::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                            ?.copy(pendingSync = doc.metadata.hasPendingWrites())
+                    }
                         .sortedBy { it.timestamp?.toDate()?.time ?: Long.MAX_VALUE }
                         .takeLast(pageSize.toInt().coerceAtLeast(1))
                 }
@@ -115,6 +123,24 @@ class ChatRepository(
         )
     }
 
+    fun observeLatestMessageStatus(chatId: String): Flow<DeliveryStatus?> = flow {
+        val uid = requireUserId()
+        emitAll(
+            db.collection("chats").document(chatId).collection("messages")
+                .whereArrayContains("participantIds", uid)
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(ChatMessage::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .maxByOrNull { it.timestamp?.toDate()?.time ?: Long.MAX_VALUE }
+                        ?.status
+                }
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    emit(null)
+                }
+        )
+    }
+
     suspend fun getOrCreateChat(peerUid: String): Result<String> {
         var path = "chats"
         var operation = OperationType.GET
@@ -124,8 +150,13 @@ class ChatRepository(
             val chatId = deterministicChatId(uid, peerUid)
             val ref = db.collection("chats").document(chatId)
             path = ref.path
-            val snap = ref.get().await()
-            if (!snap.exists()) {
+            val snap = if (isOnline()) {
+                withTimeoutOrNull(2500L) { runCatching { ref.get().await() }.getOrNull() }
+                    ?: runCatching { ref.get(Source.CACHE).await() }.getOrNull()
+            } else {
+                runCatching { ref.get(Source.CACHE).await() }.getOrNull()
+            }
+            if (snap == null || !snap.exists()) {
                 operation = OperationType.CREATE
                 val payload = mapOf(
                     "participantIds" to listOf(uid, peerUid).sorted(),
@@ -139,14 +170,13 @@ class ChatRepository(
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-                try {
-                    ref.set(payload).await()
-                } catch (createErr: FirebaseFirestoreException) {
-                    val racedDoc = runCatching { ref.get().await() }.getOrNull()
-                    if (racedDoc == null || !racedDoc.exists()) {
-                        throw createErr
+                awaitQueuedWrite(ref.set(payload), OperationType.CREATE, path, isOnline())
+                    .onFailure { createErr ->
+                        val racedDoc = runCatching { ref.get(Source.CACHE).await() }.getOrNull()
+                        if (racedDoc == null || !racedDoc.exists()) {
+                            throw createErr
+                        }
                     }
-                }
             }
             Result.success(chatId)
         } catch (e: CancellationException) {
@@ -197,12 +227,11 @@ class ChatRepository(
                 "replyToSender" to replyTo?.senderName?.take(80),
                 "forwarded" to forwarded,
                 "deliveryStatus" to DeliveryStatus.SENT.name,
+                "readBy" to emptyList<String>(),
                 "reactions" to emptyMap<String, String>(),
                 "timestamp" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
-
-            msgRef.set(payload).await()
 
             val summary = when (type) {
                 MessageType.TEXT -> cleanText.take(120)
@@ -225,9 +254,17 @@ class ChatRepository(
             if (peerId != null) {
                 roomUpdates["unreadCounts.$peerId"] = FieldValue.increment(1L)
             }
-            db.collection("chats").document(chatId).update(roomUpdates).await()
 
-            Result.success(Unit)
+            val batch = db.batch()
+            batch.set(msgRef, payload)
+            batch.update(db.collection("chats").document(chatId), roomUpdates)
+
+            awaitQueuedWrite(
+                task = batch.commit(),
+                operationType = OperationType.CREATE,
+                path = path,
+                isOnline = isOnline()
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -236,33 +273,101 @@ class ChatRepository(
         }
     }
 
-    suspend fun markChatRead(chatId: String, messages: List<ChatMessage>): Result<Unit> {
+    suspend fun markChatDelivered(chatId: String): Result<Unit> {
+        val uid = auth.currentUser?.uid ?: return Result.success(Unit)
+        val path = "chats/$chatId/messages"
+        return try {
+            val snap = db.collection("chats").document(chatId).collection("messages")
+                .whereArrayContains("participantIds", uid)
+                .get()
+                .await()
+            val msgs = snap.toObjects(ChatMessage::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            val targetIds = DeliveryStatusPolicy.resolveDeliveryAckMessageIds(msgs, uid)
+            if (targetIds.isNotEmpty()) {
+                targetIds.chunked(400).forEach { chunk ->
+                    val batch = db.batch()
+                    chunk.forEach { msgId ->
+                        val ref = db.collection("chats").document(chatId)
+                            .collection("messages").document(msgId)
+                        batch.update(
+                            ref,
+                            mapOf(
+                                "deliveryStatus" to DeliveryStatus.DELIVERED.name,
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        )
+                    }
+                    batch.commit().await()
+                }
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun markChatRead(
+        chatId: String,
+        messages: List<ChatMessage>,
+        sendReadReceipt: Boolean = true,
+        chatUnreadCount: Int? = null
+    ): Result<Unit> {
         val uid = auth.currentUser?.uid ?: return Result.success(Unit)
         return try {
-            db.collection("chats").document(chatId).update(
-                mapOf(
-                    "unreadCounts.$uid" to 0L,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-
-            val unreadIncoming = messages.filter {
-                it.senderId != uid && it.status != DeliveryStatus.READ && it.id.isNotBlank()
-            }
-            if (unreadIncoming.isNotEmpty()) {
-                val batch = db.batch()
-                unreadIncoming.take(25).forEach { msg ->
-                    val ref = db.collection("chats").document(chatId)
-                        .collection("messages").document(msg.id)
-                    batch.update(
-                        ref,
+            if (chatUnreadCount == null || chatUnreadCount > 0) {
+                awaitQueuedWrite(
+                    task = db.collection("chats").document(chatId).update(
                         mapOf(
-                            "deliveryStatus" to DeliveryStatus.READ.name,
+                            "unreadCounts.$uid" to 0L,
                             "updatedAt" to FieldValue.serverTimestamp()
                         )
+                    ),
+                    operationType = OperationType.UPDATE,
+                    path = "chats/$chatId",
+                    isOnline = isOnline()
+                )
+            }
+
+            val candidateMessages = if (messages.isNotEmpty()) {
+                messages
+            } else {
+                db.collection("chats").document(chatId).collection("messages")
+                    .whereArrayContains("participantIds", uid)
+                    .get()
+                    .await()
+                    .toObjects(ChatMessage::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            }
+
+            val targets = DeliveryStatusPolicy.resolveOpenChatReceiptUpdates(
+                messages = candidateMessages,
+                currentUserId = uid,
+                readReceiptsEnabled = sendReadReceipt
+            )
+            if (targets.isNotEmpty()) {
+                targets.chunked(400).forEach { chunk ->
+                    val batch = db.batch()
+                    chunk.forEach { target ->
+                        val ref = db.collection("chats").document(chatId)
+                            .collection("messages").document(target.messageId)
+                        val updates = mutableMapOf<String, Any>(
+                            "deliveryStatus" to target.targetStatus.name,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                        if (target.addReaderUid) {
+                            updates["readBy"] = FieldValue.arrayUnion(uid)
+                        }
+                        batch.update(ref, updates)
+                    }
+                    awaitQueuedWrite(
+                        task = batch.commit(),
+                        operationType = OperationType.UPDATE,
+                        path = "chats/$chatId/messages",
+                        isOnline = isOnline()
                     )
                 }
-                batch.commit().await()
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -275,6 +380,7 @@ class ChatRepository(
 
     suspend fun setTyping(chatId: String, isTyping: Boolean): Result<Unit> {
         val uid = auth.currentUser?.uid ?: return Result.success(Unit)
+        if (!isOnline()) return Result.success(Unit)
         return try {
             val op = if (isTyping) FieldValue.arrayUnion(uid) else FieldValue.arrayRemove(uid)
             db.collection("chats").document(chatId).update(
@@ -330,14 +436,18 @@ class ChatRepository(
             requireUserId()
             val clean = newText.trim().take(InputValidator.MAX_MESSAGE_TEXT)
             require(clean.isNotEmpty()) { "Message text cannot be empty." }
-            db.document(path).update(
-                mapOf(
-                    "text" to clean,
-                    "editedAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-            Result.success(Unit)
+            awaitQueuedWrite(
+                task = db.document(path).update(
+                    mapOf(
+                        "text" to clean,
+                        "editedAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ),
+                operationType = OperationType.UPDATE,
+                path = path,
+                isOnline = isOnline()
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -350,14 +460,18 @@ class ChatRepository(
         val path = "chats/$chatId/messages/$messageId"
         return try {
             requireUserId()
-            db.document(path).update(
-                mapOf(
-                    "text" to "This message was deleted",
-                    "deletedAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-            Result.success(Unit)
+            awaitQueuedWrite(
+                task = db.document(path).update(
+                    mapOf(
+                        "text" to "This message was deleted",
+                        "deletedAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ),
+                operationType = OperationType.UPDATE,
+                path = path,
+                isOnline = isOnline()
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -370,19 +484,18 @@ class ChatRepository(
         val path = "chats/$chatId/messages/${message.id}"
         return try {
             val uid = requireUserId()
-            val updated = message.reactions.toMutableMap()
-            if (updated[uid] == emoji) {
-                updated.remove(uid)
-            } else {
-                updated[uid] = emoji
-            }
-            db.document(path).update(
-                mapOf(
-                    "reactions" to updated,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-            Result.success(Unit)
+            val reactionValue: Any = if (message.reactions[uid] == emoji) FieldValue.delete() else emoji
+            awaitQueuedWrite(
+                task = db.document(path).update(
+                    mapOf(
+                        "reactions.$uid" to reactionValue,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ),
+                operationType = OperationType.UPDATE,
+                path = path,
+                isOnline = isOnline()
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
