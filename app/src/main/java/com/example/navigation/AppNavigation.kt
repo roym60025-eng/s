@@ -28,6 +28,8 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.example.admin.AdminPanelScreen
+import com.example.admin.AdminViewModel
 import com.example.authentication.AuthFlowRoot
 import com.example.authentication.AuthViewModel
 import com.example.calls.ActiveCallScreen
@@ -75,6 +77,7 @@ object Routes {
     const val BLOCKED_CONTACTS = "blocked_contacts"
     const val ADD_CONTACT = "add_contact/{mode}"
     const val MY_QR_CODE = "my_qr_code"
+    const val ADMIN_PANEL = "admin_panel"
 
     fun chatDetail(chatId: String) = "chat_detail/$chatId"
     fun groupChat(groupId: String) = "group_chat/$groupId"
@@ -170,6 +173,7 @@ private fun AuthenticatedShell(
         if (!needsProfileSetup) {
             withContext(Dispatchers.IO) {
                 container.authAndUserRepository.updatePresence(true)
+                container.auditLogRepository.logSessionOpenedIfNeeded(currentUserId)
             }
         }
         withContext(Dispatchers.IO) {
@@ -293,7 +297,8 @@ private fun AuthenticatedShell(
                     currentUserId = currentUserId,
                     authRepository = container.authAndUserRepository,
                     storageRepository = container.storageMediaRepository,
-                    preferencesDataStore = container.preferencesDataStore
+                    preferencesDataStore = container.preferencesDataStore,
+                    auditLogRepository = container.auditLogRepository
                 )
             }
         }
@@ -336,6 +341,7 @@ private fun AuthenticatedShell(
                     onOpenMyQr = { navController.navigate(Routes.MY_QR_CODE) },
                     onOpenProfile = { navController.navigate(Routes.PROFILE) },
                     onOpenSettings = { navController.navigate(Routes.SETTINGS) },
+                    onOpenAdminPanel = { navController.navigate(Routes.ADMIN_PANEL) },
                     onStartVoiceCall = { peer ->
                         callsViewModel.startOutgoingCall(peer, CallType.VOICE) { callId ->
                             navController.navigate(Routes.activeCall(callId))
@@ -387,7 +393,8 @@ private fun AuthenticatedShell(
                     onOpenSettings = { navController.navigate(Routes.SETTINGS) },
                     onOpenBlocked = { navController.navigate(Routes.BLOCKED_CONTACTS) },
                     onOpenMyQr = { navController.navigate(Routes.MY_QR_CODE) },
-                    onOpenAddContact = { navController.navigate(Routes.addContact(AddContactTab.PHONE)) }
+                    onOpenAddContact = { navController.navigate(Routes.addContact(AddContactTab.PHONE)) },
+                    onOpenAdminPanel = { navController.navigate(Routes.ADMIN_PANEL) }
                 )
             }
 
@@ -518,7 +525,27 @@ private fun AuthenticatedShell(
                 SettingsScreen(
                     viewModel = profileSettingsViewModel,
                     onBack = { navController.popBackStack() },
-                    onOpenBlocked = { navController.navigate(Routes.BLOCKED_CONTACTS) }
+                    onOpenBlocked = { navController.navigate(Routes.BLOCKED_CONTACTS) },
+                    onOpenAdminPanel = { navController.navigate(Routes.ADMIN_PANEL) }
+                )
+            }
+
+            composable(Routes.ADMIN_PANEL) {
+                val adminVm: AdminViewModel = viewModel(
+                    key = "admin_$currentUserId",
+                    factory = viewModelFactory {
+                        initializer {
+                            AdminViewModel(
+                                currentUserId = currentUserId,
+                                authRepository = container.authAndUserRepository,
+                                auditLogRepository = container.auditLogRepository
+                            )
+                        }
+                    }
+                )
+                AdminPanelScreen(
+                    viewModel = adminVm,
+                    onBack = { navController.popBackStack() }
                 )
             }
 

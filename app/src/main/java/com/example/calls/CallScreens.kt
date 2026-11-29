@@ -8,6 +8,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -76,6 +77,10 @@ import com.example.presentation.components.EmptyIllustrationState
 import com.example.presentation.components.ErrorBannerCard
 import com.example.presentation.components.LoadingStateBox
 import com.example.presentation.components.UserAvatar
+import com.example.profile.PeerFullScreenPhotoDialog
+import com.example.profile.PeerProfileInfoDialog
+import com.example.profile.PeerProfileTarget
+import com.example.profile.PeerQuickProfileDialog
 import com.example.ui.theme.AppThemeTokens
 import com.example.ui.theme.DangerRose
 import com.example.ui.theme.OnlineEmerald
@@ -92,6 +97,10 @@ fun CallHistoryTabContent(
     onStartVideoCall: (UserProfile) -> Unit,
     onStartOrJoinGroupCall: ((groupId: String, callType: CallType) -> Unit)? = null
 ) {
+    var quickProfileTarget by remember { mutableStateOf<PeerProfileTarget?>(null) }
+    var fullPhotoTarget by remember { mutableStateOf<PeerProfileTarget?>(null) }
+    var infoProfileTarget by remember { mutableStateOf<PeerProfileTarget?>(null) }
+
     when (callsState) {
         is UiState.Loading -> LoadingStateBox("Loading call history...")
         is UiState.Error -> ErrorBannerCard(callsState.message, modifier = Modifier.padding(16.dp))
@@ -142,6 +151,22 @@ fun CallHistoryTabContent(
                         }
                         val accent = AppThemeTokens.current.accentColor
                         val tint = if (isMissedOrRejected) DangerRose else accent
+                        val inspectTarget = if (isGroupCall) {
+                            PeerProfileTarget(
+                                uid = call.groupId.orEmpty(),
+                                displayName = displayName,
+                                photoUrl = displayPhoto,
+                                isGroup = true,
+                                groupMemberCount = call.participantIds.size
+                            )
+                        } else {
+                            peerProfile?.let { PeerProfileTarget.fromUserProfile(it) }
+                                ?: PeerProfileTarget(
+                                    uid = peerId,
+                                    displayName = displayName,
+                                    photoUrl = displayPhoto
+                                )
+                        }
 
                         Row(
                             modifier = Modifier
@@ -149,7 +174,14 @@ fun CallHistoryTabContent(
                                 .padding(horizontal = 16.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            UserAvatar(displayName, displayPhoto, size = 52.dp)
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .clickable { quickProfileTarget = inspectTarget }
+                                    .testTag("call_history_avatar_${call.id}")
+                            ) {
+                                UserAvatar(displayName, displayPhoto, size = 52.dp)
+                            }
                             Spacer(modifier = Modifier.width(14.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
@@ -207,6 +239,102 @@ fun CallHistoryTabContent(
                 }
             }
         }
+    }
+
+    quickProfileTarget?.let { target ->
+        PeerQuickProfileDialog(
+            target = target,
+            onDismiss = { quickProfileTarget = null },
+            onViewFullPhoto = {
+                quickProfileTarget = null
+                fullPhotoTarget = target
+            },
+            onVoiceCall = when {
+                target.isGroup && target.uid.isNotBlank() && onStartOrJoinGroupCall != null -> {
+                    {
+                        quickProfileTarget = null
+                        onStartOrJoinGroupCall(target.uid, CallType.VOICE)
+                    }
+                }
+                !target.isGroup && target.userProfile != null -> {
+                    {
+                        quickProfileTarget = null
+                        onStartVoiceCall(target.userProfile)
+                    }
+                }
+                else -> null
+            },
+            onVideoCall = when {
+                target.isGroup && target.uid.isNotBlank() && onStartOrJoinGroupCall != null -> {
+                    {
+                        quickProfileTarget = null
+                        onStartOrJoinGroupCall(target.uid, CallType.VIDEO)
+                    }
+                }
+                !target.isGroup && target.userProfile != null -> {
+                    {
+                        quickProfileTarget = null
+                        onStartVideoCall(target.userProfile)
+                    }
+                }
+                else -> null
+            },
+            onOpenInfo = {
+                quickProfileTarget = null
+                infoProfileTarget = target
+            }
+        )
+    }
+
+    infoProfileTarget?.let { target ->
+        PeerProfileInfoDialog(
+            target = target,
+            onDismiss = { infoProfileTarget = null },
+            onVoiceCall = when {
+                target.isGroup && target.uid.isNotBlank() && onStartOrJoinGroupCall != null -> {
+                    {
+                        infoProfileTarget = null
+                        onStartOrJoinGroupCall(target.uid, CallType.VOICE)
+                    }
+                }
+                !target.isGroup && target.userProfile != null -> {
+                    {
+                        infoProfileTarget = null
+                        onStartVoiceCall(target.userProfile)
+                    }
+                }
+                else -> null
+            },
+            onVideoCall = when {
+                target.isGroup && target.uid.isNotBlank() && onStartOrJoinGroupCall != null -> {
+                    {
+                        infoProfileTarget = null
+                        onStartOrJoinGroupCall(target.uid, CallType.VIDEO)
+                    }
+                }
+                !target.isGroup && target.userProfile != null -> {
+                    {
+                        infoProfileTarget = null
+                        onStartVideoCall(target.userProfile)
+                    }
+                }
+                else -> null
+            }
+        )
+    }
+
+    fullPhotoTarget?.let { target ->
+        PeerFullScreenPhotoDialog(
+            displayName = target.displayName,
+            photoUrl = target.photoUrl,
+            subtitle = when {
+                target.isGroup -> "${target.groupMemberCount} members"
+                target.online -> "online"
+                target.lastSeen != null -> "last seen ${DateTimeUtils.formatLastSeen(target.lastSeen)}"
+                else -> null
+            },
+            onDismiss = { fullPhotoTarget = null }
+        )
     }
 }
 

@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.local.PreferencesDataStore
 import com.example.data.remote.MediaUploadProgress
 import com.example.data.remote.StorageMediaRepository
+import com.example.data.repository.AuditLogRepository
 import com.example.data.repository.AuthAndUserRepository
 import com.example.domain.model.AppThemeStyle
 import com.example.domain.model.ThemeMode
@@ -20,6 +21,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -27,8 +29,13 @@ class ProfileSettingsViewModel(
     val currentUserId: String,
     private val authRepository: AuthAndUserRepository,
     private val storageRepository: StorageMediaRepository,
-    private val preferencesDataStore: PreferencesDataStore
+    private val preferencesDataStore: PreferencesDataStore,
+    private val auditLogRepository: AuditLogRepository? = null
 ) : ViewModel() {
+
+    val isAppAdmin: StateFlow<Boolean> = (auditLogRepository?.observeIsAppAdmin() ?: flowOf(false))
+        .catch { emit(false) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), false)
 
     val userProfile: StateFlow<UserProfile?> = authRepository.observeUserProfile(currentUserId)
         .catch { unwrapFirestoreError(it); emit(null) }

@@ -31,6 +31,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.AddAPhoto
+import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteForever
@@ -117,11 +118,13 @@ fun ProfileScreen(
     onOpenSettings: () -> Unit,
     onOpenBlocked: () -> Unit,
     onOpenMyQr: () -> Unit,
-    onOpenAddContact: () -> Unit
+    onOpenAddContact: () -> Unit,
+    onOpenAdminPanel: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val profile by viewModel.userProfile.collectAsStateWithLifecycle()
     val settings by viewModel.privateSettings.collectAsStateWithLifecycle()
+    val isAppAdmin by viewModel.isAppAdmin.collectAsStateWithLifecycle()
     val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
     val appThemeStyle by viewModel.appThemeStyle.collectAsStateWithLifecycle()
     val uploadProgress by viewModel.uploadProgress.collectAsStateWithLifecycle()
@@ -407,6 +410,14 @@ fun ProfileScreen(
                 trailingColorBadge = palette.accentColor,
                 onClick = { showThemeSheet = true },
                 modifier = Modifier.testTag("profile_theme_button")
+            )
+            ProfileMenuRow(
+                icon = Icons.Default.AdminPanelSettings,
+                title = "Admin Panel",
+                trailingText = if (isAppAdmin) "Authorized" else "Logins & Deletes",
+                trailingColorBadge = if (isAppAdmin) palette.accentColor else null,
+                onClick = onOpenAdminPanel,
+                modifier = Modifier.testTag("profile_admin_panel_button")
             )
             ProfileMenuRow(
                 icon = Icons.Default.Settings,
@@ -705,10 +716,12 @@ fun EditProfileScreen(
 fun SettingsScreen(
     viewModel: ProfileSettingsViewModel,
     onBack: () -> Unit,
-    onOpenBlocked: () -> Unit
+    onOpenBlocked: () -> Unit,
+    onOpenAdminPanel: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val settings by viewModel.privateSettings.collectAsStateWithLifecycle()
+    val isAppAdmin by viewModel.isAppAdmin.collectAsStateWithLifecycle()
     val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
     val appThemeStyle by viewModel.appThemeStyle.collectAsStateWithLifecycle()
     var showDeleteConfirm by remember { mutableStateOf(false) }
@@ -844,6 +857,68 @@ fun SettingsScreen(
                     onCheckedChange = { viewModel.updateSettingToggle("notifyCalls", it) },
                     modifier = Modifier.padding(horizontal = 20.dp)
                 )
+            }
+
+            item { HorizontalDivider(modifier = Modifier.padding(horizontal = 20.dp)) }
+
+            item {
+                Text(
+                    text = "Administration",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = palette.accentColor,
+                    modifier = Modifier.padding(horizontal = 20.dp)
+                )
+            }
+            item {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .clickable { onOpenAdminPanel() }
+                        .testTag("settings_admin_panel_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = palette.accentColor.copy(alpha = 0.14f),
+                            modifier = Modifier.size(42.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Default.AdminPanelSettings,
+                                    contentDescription = "Admin Panel",
+                                    tint = palette.accentColor,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Admin Panel",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = "View who logged in and who deleted messages or photos",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Text(
+                            text = if (isAppAdmin) "Open" else "Locked",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                            color = if (isAppAdmin) palette.buttonColor else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
             }
 
             item { HorizontalDivider(modifier = Modifier.padding(horizontal = 20.dp)) }

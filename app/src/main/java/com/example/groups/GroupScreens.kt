@@ -1,12 +1,21 @@
 package com.example.groups
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -45,8 +54,10 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AddAPhoto
 import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Mic
@@ -80,10 +91,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -91,12 +106,18 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
+import com.example.R
 import com.example.domain.model.CallSession
 import com.example.domain.model.GroupChat
 import com.example.domain.model.GroupMessage
@@ -108,16 +129,25 @@ import com.example.messaging.FullScreenChatImageViewerDialog
 import com.example.messaging.MessageReactionActionMenu
 import com.example.messaging.MessageReactionsRow
 import com.example.messaging.PendingChatMediaPreview
+import com.example.messaging.QuotedReplyBubbleBlock
+import com.example.messaging.ReplyAnchorBar
+import com.example.messaging.ReplyQuoteHelper
 import com.example.messaging.RichMessageTextWithLinkCard
 import com.example.messaging.ViewerMediaItem
+import com.example.presentation.components.AnimatedTypingDots
 import com.example.presentation.components.ChatDoodleWallpaper
 import com.example.presentation.components.DeliveryTickIcon
 import com.example.presentation.components.ErrorBannerCard
 import com.example.presentation.components.LoadingStateBox
 import com.example.presentation.components.OfflineQueueBanner
+import com.example.presentation.components.TypingIndicatorBubble
 import com.example.presentation.components.UserAvatar
 import com.example.presentation.components.VoiceMessageBubbleContent
 import com.example.presentation.components.VoiceRecordingBar
+import com.example.profile.PeerFullScreenPhotoDialog
+import com.example.profile.PeerProfileInfoDialog
+import com.example.profile.PeerProfileTarget
+import com.example.profile.PeerQuickProfileDialog
 import com.example.ui.theme.AppThemeTokens
 import com.example.ui.theme.DeepIndigoInk
 import com.example.ui.theme.MutedSlateDark
@@ -125,6 +155,8 @@ import com.example.ui.theme.MutedSlateLight
 import com.example.ui.theme.OnlineEmerald
 import com.example.utils.DateTimeUtils
 import com.example.utils.VoicePlaybackState
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -277,9 +309,19 @@ fun GroupChatScreen(
 ) {
     val context = LocalContext.current
     val app = context.applicationContext as? com.example.ManojSonaliApp
-    androidx.compose.runtime.DisposableEffect(groupId) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    androidx.compose.runtime.DisposableEffect(lifecycleOwner, groupId) {
         app?.container?.notificationMonitor?.setActiveGroup(groupId)
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                viewModel.clearGroupTyping(groupId)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            viewModel.clearGroupTyping(groupId, detached = true)
+            viewModel.cancelReply()
             app?.container?.notificationMonitor?.setActiveGroup(null)
             viewModel.cancelVoiceRecording()
             app?.container?.voiceRecorderPlayer?.stopPlayback()
@@ -288,9 +330,11 @@ fun GroupChatScreen(
 
     val groupFlow = remember(groupId) { viewModel.observeGroup(groupId) }
     val messagesFlow = remember(groupId) { viewModel.observeGroupMessages(groupId) }
+    val typingMembersFlow = remember(groupId) { viewModel.observeTypingMembers(groupId) }
 
     val group by groupFlow.collectAsStateWithLifecycle()
     val messagesState by messagesFlow.collectAsStateWithLifecycle()
+    val typingMembers by typingMembersFlow.collectAsStateWithLifecycle()
     val privateSettings by viewModel.privateSettings.collectAsStateWithLifecycle()
     val uploadProgress by viewModel.uploadProgress.collectAsStateWithLifecycle()
     val uploadingPreviewUri by viewModel.uploadingPreviewUri.collectAsStateWithLifecycle()
@@ -307,17 +351,36 @@ fun GroupChatScreen(
     }
 
     var composer by remember { mutableStateOf("") }
-    var replyTarget by remember { mutableStateOf<GroupMessage?>(null) }
+    val replyTarget by viewModel.replyingTo.collectAsStateWithLifecycle()
+    var highlightedMessageId by remember { mutableStateOf<String?>(null) }
+    val coroutineScope = rememberCoroutineScope()
+    val composerFocusRequester = remember { FocusRequester() }
+    LaunchedEffect(replyTarget?.id) {
+        if (replyTarget != null) {
+            runCatching { composerFocusRequester.requestFocus() }
+        }
+    }
     var showCamera by remember { mutableStateOf(false) }
+    var showGroupFullPhoto by remember { mutableStateOf(false) }
     var previewImageMessage by remember { mutableStateOf<GroupMessage?>(null) }
-    var pendingSendPreview by remember { mutableStateOf<PendingChatMediaPreview?>(null) }
+    var deleteTargetMessage by remember { mutableStateOf<GroupMessage?>(null) }
+    var pendingPreviewUriString by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingPreviewTypeName by rememberSaveable { mutableStateOf<String?>(null) }
+    val pendingSendPreview = remember(pendingPreviewUriString, pendingPreviewTypeName) {
+        val uriStr = pendingPreviewUriString ?: return@remember null
+        val parsedUri = runCatching { Uri.parse(uriStr) }.getOrNull() ?: return@remember null
+        val type = pendingPreviewTypeName?.let { runCatching { MessageType.valueOf(it) }.getOrNull() }
+            ?: MessageType.IMAGE
+        PendingChatMediaPreview(parsedUri, type)
+    }
     val listState = rememberLazyListState()
 
     val photoPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
-            pendingSendPreview = PendingChatMediaPreview(uri, MessageType.IMAGE)
+            pendingPreviewUriString = uri.toString()
+            pendingPreviewTypeName = MessageType.IMAGE.name
         }
     }
 
@@ -339,7 +402,8 @@ fun GroupChatScreen(
         CameraCaptureScreen(
             onCaptured = { uri ->
                 showCamera = false
-                pendingSendPreview = PendingChatMediaPreview(uri, MessageType.IMAGE)
+                pendingPreviewUriString = uri.toString()
+                pendingPreviewTypeName = MessageType.IMAGE.name
             },
             onClose = { showCamera = false }
         )
@@ -350,17 +414,22 @@ fun GroupChatScreen(
         ChatMediaSendPreviewDialog(
             preview = preview,
             recipientName = group?.name ?: "Group",
-            onDismiss = { pendingSendPreview = null },
+            onDismiss = {
+                pendingPreviewUriString = null
+                pendingPreviewTypeName = null
+            },
             onConfirmSend = { caption ->
-                viewModel.sendGroupMedia(groupId, group, preview.uri, preview.type, caption)
-                pendingSendPreview = null
+                viewModel.sendGroupMedia(groupId, group, preview.uri, preview.type, caption, replyTarget)
+                pendingPreviewUriString = null
+                pendingPreviewTypeName = null
             },
             onChangeMedia = {
                 photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
             },
             onConfirmSendUri = { rotatedUri, caption ->
-                viewModel.sendGroupMedia(groupId, group, rotatedUri, preview.type, caption)
-                pendingSendPreview = null
+                viewModel.sendGroupMedia(groupId, group, rotatedUri, preview.type, caption, replyTarget)
+                pendingPreviewUriString = null
+                pendingPreviewTypeName = null
             }
         )
         return
@@ -375,7 +444,14 @@ fun GroupChatScreen(
                 subtitle = DateTimeUtils.formatMessageTime(mediaMsg.timestamp),
                 caption = mediaMsg.text
             ),
-            onDismiss = { previewImageMessage = null }
+            onDismiss = { previewImageMessage = null },
+            onDelete = if (!mediaMsg.isDeleted) {
+                {
+                    val target = mediaMsg
+                    previewImageMessage = null
+                    deleteTargetMessage = target
+                }
+            } else null
         )
         return
     }
@@ -399,13 +475,24 @@ fun GroupChatScreen(
                     }
                 },
                 title = {
-                    Row(
-                        modifier = Modifier.clickable(onClick = onOpenInfo),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        UserAvatar(group?.name ?: "Group", group?.imageUrl, size = 38.dp)
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Column {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .clickable { showGroupFullPhoto = true }
+                                .testTag("group_header_avatar_button")
+                        ) {
+                            UserAvatar(group?.name ?: "Group", group?.imageUrl, size = 38.dp)
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column(
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(onClick = onOpenInfo)
+                                .padding(horizontal = 4.dp, vertical = 2.dp)
+                                .testTag("group_header_info_button")
+                        ) {
                             Text(
                                 text = group?.name ?: "Group",
                                 style = MaterialTheme.typography.titleMedium,
@@ -413,11 +500,37 @@ fun GroupChatScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            Text(
-                                text = "${group?.memberIds?.size ?: 0} members · Tap for info",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color.White.copy(alpha = 0.85f)
-                            )
+                            if (typingMembers.isNotEmpty()) {
+                                val typingText = if (typingMembers.size == 1) {
+                                    stringResource(R.string.group_typing_one, typingMembers.first().displayName)
+                                } else {
+                                    stringResource(R.string.group_typing_many, typingMembers.size)
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.testTag("group_typing_status")
+                                ) {
+                                    AnimatedTypingDots(
+                                        color = Color.White,
+                                        dotSize = 4.dp,
+                                        spacing = 3.dp
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = typingText,
+                                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                        color = Color.White.copy(alpha = 0.95f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            } else {
+                                Text(
+                                    text = "${group?.memberIds?.size ?: 0} members · Tap for info",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color.White.copy(alpha = 0.85f)
+                                )
+                            }
                         }
                     }
                 },
@@ -511,7 +624,9 @@ fun GroupChatScreen(
                     is UiState.Loading -> LoadingStateBox("Loading group messages...")
                     is UiState.Error -> ErrorBannerCard(state.message, modifier = Modifier.padding(16.dp))
                     is UiState.Success -> {
-                        val list = state.data
+                        val list = remember(state.data, viewModel.currentUserId) {
+                            state.data.filter { !it.isDeletedFor(viewModel.currentUserId) }
+                        }
                         val readReceiptsEnabled = privateSettings?.readReceiptsEnabled ?: true
                         val unreadGroupReceiptCount = list.count {
                             it.senderId != viewModel.currentUserId &&
@@ -520,6 +635,15 @@ fun GroupChatScreen(
                         }
                         LaunchedEffect(list.size, uploadingPreviewUri) {
                             if (list.isNotEmpty()) listState.animateScrollToItem(list.lastIndex)
+                        }
+                        LaunchedEffect(typingMembers.isNotEmpty()) {
+                            if (typingMembers.isNotEmpty() && list.isNotEmpty()) {
+                                val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                                val totalItems = listState.layoutInfo.totalItemsCount
+                                if (totalItems <= 10 || lastVisible >= (totalItems - 3)) {
+                                    listState.animateScrollToItem((totalItems - 1).coerceAtLeast(0))
+                                }
+                            }
                         }
                         LaunchedEffect(groupId, list.lastOrNull()?.id, unreadGroupReceiptCount, readReceiptsEnabled) {
                             if (list.isNotEmpty()) {
@@ -537,12 +661,32 @@ fun GroupChatScreen(
                                     message = msg,
                                     currentUserId = viewModel.currentUserId,
                                     isMine = msg.senderId == viewModel.currentUserId,
+                                    isHighlighted = highlightedMessageId == msg.id,
                                     playbackState = playbackState,
                                     onOpenImage = { previewImageMessage = msg },
                                     onPlayVoice = { viewModel.toggleVoicePlayback(msg) },
                                     onSeekVoice = { fraction -> viewModel.seekVoicePlayback(msg, fraction) },
                                     onCycleVoiceSpeed = { viewModel.cycleVoicePlaybackSpeed() },
-                                    onReply = { replyTarget = msg },
+                                    onJumpToReplySource = { replyId ->
+                                        val targetIdx = list.indexOfFirst { it.id == replyId }
+                                        if (targetIdx >= 0) {
+                                            coroutineScope.launch {
+                                                listState.animateScrollToItem(targetIdx)
+                                                highlightedMessageId = replyId
+                                                delay(1400L)
+                                                if (highlightedMessageId == replyId) {
+                                                    highlightedMessageId = null
+                                                }
+                                            }
+                                        }
+                                    },
+                                    onReply = { viewModel.startReply(msg) },
+                                    onCopy = {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        cm.setPrimaryClip(ClipData.newPlainText("message", msg.text))
+                                        Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
+                                    },
+                                    onDelete = { deleteTargetMessage = msg },
                                     onReact = { emoji -> viewModel.toggleReaction(groupId, msg, emoji) }
                                 )
                             }
@@ -589,31 +733,47 @@ fun GroupChatScreen(
                                     }
                                 }
                             }
+                            item(key = "group_typing_indicator_footer") {
+                                androidx.compose.animation.AnimatedVisibility(
+                                    visible = typingMembers.isNotEmpty(),
+                                    enter = fadeIn() + expandVertically(),
+                                    exit = fadeOut() + shrinkVertically()
+                                ) {
+                                    val firstTyper = typingMembers.firstOrNull()
+                                    if (firstTyper != null) {
+                                        TypingIndicatorBubble(
+                                            peerName = firstTyper.displayName,
+                                            peerPhotoUrl = firstTyper.photoUrl,
+                                            modifier = Modifier.padding(top = 2.dp)
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
 
-            AnimatedVisibility(visible = replyTarget != null) {
-                Surface(color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Replying to ${replyTarget?.senderName ?: "member"}", style = MaterialTheme.typography.labelMedium)
-                            Text(
-                                text = replyTarget?.text.orEmpty().ifBlank { "Media attachment" },
-                                style = MaterialTheme.typography.bodySmall,
-                                maxLines = 1
-                            )
-                        }
-                        IconButton(onClick = { replyTarget = null }) {
-                            Icon(Icons.Default.Close, contentDescription = "Cancel reply")
-                        }
-                    }
-                }
-            }
+            val activeGroupReply = replyTarget
+            ReplyAnchorBar(
+                visible = activeGroupReply != null,
+                title = if (activeGroupReply != null) {
+                    stringResource(
+                        R.string.replying_to_prefix,
+                        ReplyQuoteHelper.resolveAnchorSenderLabel(
+                            senderId = activeGroupReply.senderId,
+                            senderName = activeGroupReply.senderName,
+                            currentUserId = viewModel.currentUserId,
+                            fallbackPeerName = "member"
+                        )
+                    )
+                } else "",
+                snippet = activeGroupReply?.let { ReplyQuoteHelper.fromGroupMessage(it) } ?: "",
+                thumbnailUrl = activeGroupReply?.takeIf { it.messageType == MessageType.IMAGE }?.mediaUrl,
+                bannerTestTag = "group_reply_preview_banner",
+                cancelButtonTestTag = "group_cancel_reply_button",
+                onCancel = viewModel::cancelReply
+            )
 
             Box(
                 modifier = Modifier
@@ -636,7 +796,6 @@ fun GroupChatScreen(
                             val g = group
                             if (g != null) {
                                 viewModel.stopAndSendVoiceRecording(g, replyTarget)
-                                replyTarget = null
                             } else {
                                 viewModel.cancelVoiceRecording()
                             }
@@ -675,11 +834,17 @@ fun GroupChatScreen(
                             }
                             OutlinedTextField(
                                 value = composer,
-                                onValueChange = { composer = it },
+                                onValueChange = {
+                                    composer = it
+                                    viewModel.onGroupComposerChanged(groupId, it)
+                                },
                                 placeholder = { Text("Message group...") },
                                 maxLines = 4,
                                 shape = RoundedCornerShape(24.dp),
-                                modifier = Modifier.weight(1f).testTag("group_message_input")
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .focusRequester(composerFocusRequester)
+                                    .testTag("group_message_input")
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             if (composer.isNotBlank()) {
@@ -688,7 +853,6 @@ fun GroupChatScreen(
                                         val g = group ?: return@IconButton
                                         viewModel.sendGroupMessage(g, composer, replyTarget)
                                         composer = ""
-                                        replyTarget = null
                                     },
                                     modifier = Modifier
                                         .size(48.dp)
@@ -726,8 +890,76 @@ fun GroupChatScreen(
             }
         }
     }
-}
+    }
 
+    deleteTargetMessage?.let { target ->
+        val isPhoto = target.messageType == MessageType.IMAGE
+        val isGroupAdmin = group?.adminIds?.contains(viewModel.currentUserId) == true
+        val canDeleteForEveryone = !target.isDeleted && (target.senderId == viewModel.currentUserId || isGroupAdmin)
+        AlertDialog(
+            onDismissRequest = { deleteTargetMessage = null },
+            title = {
+                Text(
+                    stringResource(
+                        if (isPhoto) R.string.group_delete_photo_title else R.string.group_delete_message_title
+                    )
+                )
+            },
+            text = {
+                Text(
+                    stringResource(
+                        if (isPhoto) R.string.group_delete_photo_body else R.string.group_delete_message_body
+                    )
+                )
+            },
+            confirmButton = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.End
+                ) {
+                    if (canDeleteForEveryone) {
+                        TextButton(
+                            onClick = {
+                                deleteTargetMessage = null
+                                viewModel.deleteGroupMessageForEveryone(groupId, target)
+                            },
+                            modifier = Modifier.testTag("confirm_delete_for_everyone")
+                        ) {
+                            Text(
+                                text = stringResource(R.string.delete_for_everyone),
+                                color = MaterialTheme.colorScheme.error,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                    TextButton(
+                        onClick = {
+                            deleteTargetMessage = null
+                            viewModel.deleteGroupMessageForMe(groupId, target)
+                        },
+                        modifier = Modifier.testTag("confirm_delete_for_me")
+                    ) {
+                        Text(
+                            text = stringResource(R.string.delete_for_me),
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                    TextButton(onClick = { deleteTargetMessage = null }) {
+                        Text(stringResource(R.string.profile_photo_cancel))
+                    }
+                }
+            }
+        )
+    }
+
+    if (showGroupFullPhoto && group != null) {
+        PeerFullScreenPhotoDialog(
+            displayName = group!!.name.ifBlank { "Group" },
+            photoUrl = group!!.imageUrl,
+            subtitle = "${group!!.memberIds.size} members",
+            onDismiss = { showGroupFullPhoto = false }
+        )
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -736,12 +968,16 @@ private fun GroupMessageBubble(
     message: GroupMessage,
     currentUserId: String,
     isMine: Boolean,
+    isHighlighted: Boolean = false,
     playbackState: VoicePlaybackState,
     onOpenImage: () -> Unit,
     onPlayVoice: () -> Unit,
     onSeekVoice: (Float) -> Unit,
     onCycleVoiceSpeed: () -> Unit,
+    onJumpToReplySource: (String) -> Unit,
     onReply: () -> Unit,
+    onCopy: () -> Unit,
+    onDelete: () -> Unit,
     onReact: (String) -> Unit
 ) {
     val palette = AppThemeTokens.current
@@ -769,24 +1005,26 @@ private fun GroupMessageBubble(
                 shape = shape,
                 shadowElevation = 0.8.dp,
                 color = bubbleColor,
+                border = if (isHighlighted) BorderStroke(2.dp, palette.accentColor) else null,
                 modifier = Modifier
                     .widthIn(max = 300.dp)
                     .clip(shape)
                     .combinedClickable(
                         onClick = {
-                            if (message.messageType == MessageType.IMAGE) {
-                                onOpenImage()
-                            } else if (message.messageType == MessageType.VOICE || message.messageType == MessageType.AUDIO) {
-                                onPlayVoice()
+                            if (!message.isDeleted) {
+                                if (message.messageType == MessageType.IMAGE) {
+                                    onOpenImage()
+                                } else if (message.messageType == MessageType.VOICE || message.messageType == MessageType.AUDIO) {
+                                    onPlayVoice()
+                                }
                             }
                         },
                         onLongClick = {
-                            if (!message.isDeleted) {
-                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                showMenu = true
-                            }
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            showMenu = true
                         }
                     )
+                    .testTag("group_message_bubble_${message.id}")
             ) {
                 Column(modifier = Modifier.padding(horizontal = padH, vertical = padV)) {
                     if (!isMine && !message.senderName.isNullOrBlank()) {
@@ -798,104 +1036,125 @@ private fun GroupMessageBubble(
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                     }
-                    if (!message.replyToText.isNullOrBlank()) {
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = Color.Black.copy(alpha = 0.14f),
+                    if (!message.isDeleted && !message.replyToText.isNullOrBlank()) {
+                        QuotedReplyBubbleBlock(
+                            senderName = message.replyToSender,
+                            replyText = message.replyToText,
+                            textColor = textColor,
+                            isDark = isDark,
+                            accentColor = palette.accentColor,
+                            onClick = message.replyToId?.let { sourceId -> { onJumpToReplySource(sourceId) } },
                             modifier = Modifier
-                                .fillMaxWidth()
                                 .padding(
                                     start = if (padH == 4.dp) 4.dp else 0.dp,
                                     end = if (padH == 4.dp) 4.dp else 0.dp,
                                     bottom = 6.dp
                                 )
+                                .testTag("group_message_quoted_reply_${message.id}")
+                        )
+                    }
+                    if (message.isDeleted) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
+                            Icon(
+                                imageVector = Icons.Default.Block,
+                                contentDescription = null,
+                                tint = metaColor,
+                                modifier = Modifier.size(16.dp)
+                            )
                             Text(
-                                text = "${message.replyToSender ?: ""}: ${message.replyToText}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = textColor,
-                                maxLines = 2,
-                                modifier = Modifier.padding(8.dp)
+                                text = stringResource(
+                                    if (message.messageType == MessageType.IMAGE) {
+                                        R.string.deleted_photo_placeholder
+                                    } else {
+                                        R.string.deleted_message_placeholder
+                                    }
+                                ),
+                                style = MaterialTheme.typography.bodyMedium.copy(fontStyle = FontStyle.Italic),
+                                color = metaColor
                             )
                         }
-                    }
-                    when (message.messageType) {
-                        MessageType.IMAGE -> {
-                            if (!message.mediaUrl.isNullOrBlank()) {
-                                Box(modifier = Modifier.fillMaxWidth()) {
-                                    AsyncImage(
-                                        model = message.mediaUrl,
-                                        contentDescription = "Group photo",
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .heightIn(min = 160.dp, max = 240.dp)
-                                            .clip(RoundedCornerShape(12.dp))
-                                    )
-                                    if (isCaptionlessImage) {
-                                        Surface(
-                                            shape = RoundedCornerShape(10.dp),
-                                            color = Color.Black.copy(alpha = 0.52f),
+                    } else {
+                        when (message.messageType) {
+                            MessageType.IMAGE -> {
+                                if (!message.mediaUrl.isNullOrBlank()) {
+                                    Box(modifier = Modifier.fillMaxWidth()) {
+                                        AsyncImage(
+                                            model = message.mediaUrl,
+                                            contentDescription = "Group photo",
+                                            contentScale = ContentScale.Crop,
                                             modifier = Modifier
-                                                .align(Alignment.BottomEnd)
-                                                .padding(6.dp)
-                                        ) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                                .fillMaxWidth()
+                                                .heightIn(min = 160.dp, max = 240.dp)
+                                                .clip(RoundedCornerShape(12.dp))
+                                        )
+                                        if (isCaptionlessImage) {
+                                            Surface(
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = Color.Black.copy(alpha = 0.52f),
+                                                modifier = Modifier
+                                                    .align(Alignment.BottomEnd)
+                                                    .padding(6.dp)
                                             ) {
-                                                Text(
-                                                    text = DateTimeUtils.formatMessageTime(message.timestamp),
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = Color.White
-                                                )
-                                                if (isMine) {
-                                                    Spacer(modifier = Modifier.width(4.dp))
-                                                    DeliveryTickIcon(
-                                                        status = message.status,
-                                                        tintDefault = Color.White,
-                                                        pendingSync = message.pendingSync,
-                                                        modifier = Modifier.testTag("group_message_delivery_status_${message.id}")
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                                ) {
+                                                    Text(
+                                                        text = DateTimeUtils.formatMessageTime(message.timestamp),
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = Color.White
                                                     )
+                                                    if (isMine) {
+                                                        Spacer(modifier = Modifier.width(4.dp))
+                                                        DeliveryTickIcon(
+                                                            status = message.status,
+                                                            tintDefault = Color.White,
+                                                            pendingSync = message.pendingSync,
+                                                            modifier = Modifier.testTag("group_message_delivery_status_${message.id}")
+                                                        )
+                                                    }
                                                 }
                                             }
                                         }
                                     }
-                                }
-                                if (message.text.isNotBlank()) {
-                                    Spacer(modifier = Modifier.height(6.dp))
-                                    RichMessageTextWithLinkCard(
-                                        text = message.text,
-                                        textColor = textColor,
-                                        metaColor = metaColor,
-                                        accentColor = palette.accentColor,
-                                        isDark = isDark,
-                                        modifier = Modifier.padding(horizontal = 8.dp)
-                                    )
+                                    if (message.text.isNotBlank()) {
+                                        Spacer(modifier = Modifier.height(6.dp))
+                                        RichMessageTextWithLinkCard(
+                                            text = message.text,
+                                            textColor = textColor,
+                                            metaColor = metaColor,
+                                            accentColor = palette.accentColor,
+                                            isDark = isDark,
+                                            modifier = Modifier.padding(horizontal = 8.dp)
+                                        )
+                                    }
                                 }
                             }
-                        }
-                        MessageType.VOICE, MessageType.AUDIO -> {
-                            VoiceMessageBubbleContent(
-                                messageId = message.id,
-                                durationMs = message.voiceDurationMs,
-                                label = if (message.messageType == MessageType.AUDIO) message.mediaName else null,
-                                playbackState = playbackState,
-                                textColor = textColor,
-                                metaColor = metaColor,
-                                onTogglePlay = onPlayVoice,
-                                onSeek = onSeekVoice,
-                                onCycleSpeed = onCycleVoiceSpeed
-                            )
-                        }
-                        else -> {
-                            RichMessageTextWithLinkCard(
-                                text = message.text,
-                                textColor = textColor,
-                                metaColor = metaColor,
-                                accentColor = palette.accentColor,
-                                isDark = isDark
-                            )
+                            MessageType.VOICE, MessageType.AUDIO -> {
+                                VoiceMessageBubbleContent(
+                                    messageId = message.id,
+                                    durationMs = message.voiceDurationMs,
+                                    label = if (message.messageType == MessageType.AUDIO) message.mediaName else null,
+                                    playbackState = playbackState,
+                                    textColor = textColor,
+                                    metaColor = metaColor,
+                                    onTogglePlay = onPlayVoice,
+                                    onSeek = onSeekVoice,
+                                    onCycleSpeed = onCycleVoiceSpeed
+                                )
+                            }
+                            else -> {
+                                RichMessageTextWithLinkCard(
+                                    text = message.text,
+                                    textColor = textColor,
+                                    metaColor = metaColor,
+                                    accentColor = palette.accentColor,
+                                    isDark = isDark
+                                )
+                            }
                         }
                     }
                     if (!isCaptionlessImage) {
@@ -925,18 +1184,50 @@ private fun GroupMessageBubble(
                 }
             }
 
-            MessageReactionActionMenu(
-                expanded = showMenu,
-                messageId = message.id,
-                selectedEmoji = message.reactions[currentUserId],
-                onDismiss = { showMenu = false },
-                onReact = onReact
-            ) {
-                DropdownMenuItem(
-                    text = { Text("Reply") },
-                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.Reply, null) },
-                    onClick = { showMenu = false; onReply() }
-                )
+            if (message.isDeleted) {
+                DropdownMenu(
+                    expanded = showMenu,
+                    onDismissRequest = { showMenu = false }
+                ) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.delete_for_me)) },
+                        leadingIcon = { Icon(Icons.Default.Delete, null) },
+                        onClick = { showMenu = false; onDelete() },
+                        modifier = Modifier.testTag("group_message_delete_action_${message.id}")
+                    )
+                }
+            } else {
+                MessageReactionActionMenu(
+                    expanded = showMenu,
+                    messageId = message.id,
+                    selectedEmoji = message.reactions[currentUserId],
+                    onDismiss = { showMenu = false },
+                    onReact = onReact
+                ) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.reply_action)) },
+                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.Reply, null) },
+                        onClick = { showMenu = false; onReply() },
+                        modifier = Modifier.testTag("group_message_reply_action_${message.id}")
+                    )
+                    if (message.text.isNotBlank()) {
+                        DropdownMenuItem(
+                            text = { Text("Copy") },
+                            leadingIcon = { Icon(Icons.Default.ContentCopy, null) },
+                            onClick = { showMenu = false; onCopy() }
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                if (message.messageType == MessageType.IMAGE) "Delete photo" else "Delete"
+                            )
+                        },
+                        leadingIcon = { Icon(Icons.Default.Delete, null) },
+                        onClick = { showMenu = false; onDelete() },
+                        modifier = Modifier.testTag("group_message_delete_action_${message.id}")
+                    )
+                }
             }
         }
 
@@ -968,6 +1259,10 @@ fun GroupInfoScreen(
 
     var showAddMember by remember { mutableStateOf(false) }
     var showEditDialog by remember { mutableStateOf(false) }
+    var showGroupPhoto by remember { mutableStateOf(false) }
+    var selectedMemberTarget by remember { mutableStateOf<PeerProfileTarget?>(null) }
+    var memberInfoTarget by remember { mutableStateOf<PeerProfileTarget?>(null) }
+    var memberPhotoTarget by remember { mutableStateOf<PeerProfileTarget?>(null) }
 
     val g = group
     val isAdmin = g != null && viewModel.currentUserId in g.adminIds
@@ -1004,7 +1299,14 @@ fun GroupInfoScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        UserAvatar(g.name, g.imageUrl, size = 86.dp)
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .clickable { showGroupPhoto = true }
+                                .testTag("group_info_avatar_button")
+                        ) {
+                            UserAvatar(g.name, g.imageUrl, size = 86.dp)
+                        }
                         Spacer(modifier = Modifier.height(12.dp))
                         Text(g.name, style = MaterialTheme.typography.headlineMedium)
                         if (!g.description.isNullOrBlank()) {
@@ -1068,22 +1370,46 @@ fun GroupInfoScreen(
                 items(g.memberIds, key = { it }) { memberId ->
                     val member = usersMap[memberId]
                     val memberIsAdmin = memberId in g.adminIds
+                    val isSelf = memberId == viewModel.currentUserId
+                    val memberTarget = member?.let { PeerProfileTarget.fromUserProfile(it) }
+                        ?: PeerProfileTarget(
+                            uid = memberId,
+                            displayName = if (isSelf) "You" else "Group Member"
+                        )
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .then(
+                                if (!isSelf) {
+                                    Modifier.clickable { selectedMemberTarget = memberTarget }
+                                } else Modifier
+                            )
+                            .padding(vertical = 6.dp, horizontal = 4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        UserAvatar(member?.displayName ?: "Member", member?.photoUrl, size = 44.dp)
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .clickable {
+                                    if (isSelf) memberPhotoTarget = memberTarget
+                                    else selectedMemberTarget = memberTarget
+                                }
+                                .testTag("group_member_avatar_$memberId")
+                        ) {
+                            UserAvatar(member?.displayName ?: "Member", member?.photoUrl, size = 44.dp)
+                        }
                         Spacer(modifier = Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = if (memberId == viewModel.currentUserId) "You" else (member?.displayName ?: memberId),
+                                text = if (isSelf) "You" else (member?.displayName ?: memberId),
                                 style = MaterialTheme.typography.titleSmall
                             )
                             if (memberIsAdmin) {
                                 Text("Admin", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                             }
                         }
-                        if (isAdmin && memberId != viewModel.currentUserId) {
+                        if (isAdmin && !isSelf) {
                             IconButton(onClick = { viewModel.toggleAdmin(g.id, memberId, !memberIsAdmin) }) {
                                 Icon(Icons.Default.AdminPanelSettings, contentDescription = "Toggle admin")
                             }
@@ -1169,6 +1495,50 @@ fun GroupInfoScreen(
                 }) { Text("Save") }
             },
             dismissButton = { TextButton(onClick = { showEditDialog = false }) { Text("Cancel") } }
+        )
+    }
+
+    if (showGroupPhoto && g != null) {
+        PeerFullScreenPhotoDialog(
+            displayName = g.name.ifBlank { "Group" },
+            photoUrl = g.imageUrl,
+            subtitle = "${g.memberIds.size} members",
+            onDismiss = { showGroupPhoto = false }
+        )
+    }
+
+    selectedMemberTarget?.let { target ->
+        PeerQuickProfileDialog(
+            target = target,
+            onDismiss = { selectedMemberTarget = null },
+            onViewFullPhoto = {
+                selectedMemberTarget = null
+                memberPhotoTarget = target
+            },
+            onOpenInfo = {
+                selectedMemberTarget = null
+                memberInfoTarget = target
+            }
+        )
+    }
+
+    memberInfoTarget?.let { target ->
+        PeerProfileInfoDialog(
+            target = target,
+            onDismiss = { memberInfoTarget = null }
+        )
+    }
+
+    memberPhotoTarget?.let { target ->
+        PeerFullScreenPhotoDialog(
+            displayName = target.displayName,
+            photoUrl = target.photoUrl,
+            subtitle = when {
+                target.online -> "online"
+                target.lastSeen != null -> "last seen ${DateTimeUtils.formatLastSeen(target.lastSeen)}"
+                else -> null
+            },
+            onDismiss = { memberPhotoTarget = null }
         )
     }
 }

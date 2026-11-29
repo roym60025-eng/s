@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.widget.Toast
 import android.widget.VideoView
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -15,6 +16,7 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -91,10 +93,14 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -133,12 +139,17 @@ import com.example.presentation.components.TypingIndicatorBubble
 import com.example.presentation.components.UserAvatar
 import com.example.presentation.components.VoiceMessageBubbleContent
 import com.example.presentation.components.VoiceRecordingBar
+import com.example.profile.PeerFullScreenPhotoDialog
+import com.example.profile.PeerProfileInfoDialog
+import com.example.profile.PeerProfileTarget
 import com.example.ui.theme.AppThemeTokens
 import com.example.ui.theme.DeepIndigoInk
 import com.example.ui.theme.MutedSlateDark
 import com.example.ui.theme.MutedSlateLight
 import com.example.utils.DateTimeUtils
 import com.example.utils.VoicePlaybackState
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -198,11 +209,31 @@ fun ChatDetailScreen(
     var showEmojiBar by remember { mutableStateOf(false) }
     var showCamera by remember { mutableStateOf(false) }
     var showTopMenu by remember { mutableStateOf(false) }
+    var showPeerInfoDialog by remember { mutableStateOf(false) }
+    var showPeerFullPhoto by remember { mutableStateOf(false) }
     var forwardTargetMessage by remember { mutableStateOf<ChatMessage?>(null) }
     var previewMediaMessage by remember { mutableStateOf<ChatMessage?>(null) }
-    var pendingSendPreview by remember { mutableStateOf<PendingChatMediaPreview?>(null) }
+    var pendingPreviewUriString by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingPreviewTypeName by rememberSaveable { mutableStateOf<String?>(null) }
+    val pendingSendPreview = remember(pendingPreviewUriString, pendingPreviewTypeName) {
+        val uriStr = pendingPreviewUriString ?: return@remember null
+        val parsedUri = runCatching { Uri.parse(uriStr) }.getOrNull() ?: return@remember null
+        val type = pendingPreviewTypeName?.let { runCatching { MessageType.valueOf(it) }.getOrNull() }
+            ?: MessageType.IMAGE
+        PendingChatMediaPreview(parsedUri, type)
+    }
 
     val listState = rememberLazyListState()
+    val coroutineScope = rememberCoroutineScope()
+    val composerFocusRequester = remember { FocusRequester() }
+    var highlightedMessageId by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(replyingTo?.id, editingMessage?.id) {
+        if (replyingTo != null || editingMessage != null) {
+            runCatching { composerFocusRequester.requestFocus() }
+        }
+    }
+
     val palette = AppThemeTokens.current
     val isDark = palette.isDark
     val headerColor = palette.headerColor
@@ -211,7 +242,8 @@ fun ChatDetailScreen(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
-            pendingSendPreview = PendingChatMediaPreview(uri, MessageType.IMAGE)
+            pendingPreviewUriString = uri.toString()
+            pendingPreviewTypeName = MessageType.IMAGE.name
         }
     }
 
@@ -219,7 +251,8 @@ fun ChatDetailScreen(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
-            pendingSendPreview = PendingChatMediaPreview(uri, MessageType.VIDEO)
+            pendingPreviewUriString = uri.toString()
+            pendingPreviewTypeName = MessageType.VIDEO.name
         }
     }
 
@@ -253,7 +286,8 @@ fun ChatDetailScreen(
         CameraCaptureScreen(
             onCaptured = { uri ->
                 showCamera = false
-                pendingSendPreview = PendingChatMediaPreview(uri, MessageType.IMAGE)
+                pendingPreviewUriString = uri.toString()
+                pendingPreviewTypeName = MessageType.IMAGE.name
             },
             onClose = { showCamera = false }
         )
@@ -264,10 +298,14 @@ fun ChatDetailScreen(
         ChatMediaSendPreviewDialog(
             preview = preview,
             recipientName = peerUser?.displayName ?: "Conversation",
-            onDismiss = { pendingSendPreview = null },
+            onDismiss = {
+                pendingPreviewUriString = null
+                pendingPreviewTypeName = null
+            },
             onConfirmSend = { caption ->
                 viewModel.sendMediaUri(preview.uri, preview.type, caption)
-                pendingSendPreview = null
+                pendingPreviewUriString = null
+                pendingPreviewTypeName = null
             },
             onChangeMedia = {
                 if (preview.type == MessageType.VIDEO) {
@@ -278,7 +316,8 @@ fun ChatDetailScreen(
             },
             onConfirmSendUri = { rotatedUri, caption ->
                 viewModel.sendMediaUri(rotatedUri, preview.type, caption)
-                pendingSendPreview = null
+                pendingPreviewUriString = null
+                pendingPreviewTypeName = null
             }
         )
         return
@@ -303,7 +342,14 @@ fun ChatDetailScreen(
                 viewModel.downloadMediaToCache(mediaMsg) { msg ->
                     Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                 }
-            }
+            },
+            onDelete = if (mediaMsg.senderId == viewModel.currentUserId && !mediaMsg.isDeleted) {
+                {
+                    val target = mediaMsg
+                    previewMediaMessage = null
+                    viewModel.deleteMessage(target)
+                }
+            } else null
         )
         return
     }
@@ -325,14 +371,28 @@ fun ChatDetailScreen(
                 },
                 title = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        UserAvatar(
-                            name = peerUser?.displayName ?: "Contact",
-                            photoUrl = peerUser?.photoUrl,
-                            size = 38.dp,
-                            isOnline = peerUser?.online == true
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Column {
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .clickable { showPeerFullPhoto = true }
+                                .testTag("chat_header_avatar_button")
+                        ) {
+                            UserAvatar(
+                                name = peerUser?.displayName ?: "Contact",
+                                photoUrl = peerUser?.photoUrl,
+                                size = 38.dp,
+                                isOnline = peerUser?.online == true
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column(
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { showPeerInfoDialog = true }
+                                .padding(horizontal = 4.dp, vertical = 2.dp)
+                                .testTag("chat_header_profile_button")
+                        ) {
                             Text(
                                 text = peerUser?.displayName ?: "Conversation",
                                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
@@ -394,6 +454,22 @@ fun ChatDetailScreen(
                             expanded = showTopMenu,
                             onDismissRequest = { showTopMenu = false }
                         ) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.view_contact_menu)) },
+                                onClick = {
+                                    showTopMenu = false
+                                    showPeerInfoDialog = true
+                                },
+                                modifier = Modifier.testTag("chat_menu_view_contact")
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.view_profile_photo_menu)) },
+                                onClick = {
+                                    showTopMenu = false
+                                    showPeerFullPhoto = true
+                                },
+                                modifier = Modifier.testTag("chat_menu_view_photo")
+                            )
                             DropdownMenuItem(
                                 text = { Text("Attach Media") },
                                 onClick = {
@@ -564,11 +640,26 @@ fun ChatDetailScreen(
                                             message = msg,
                                             currentUserId = viewModel.currentUserId,
                                             isMine = isMine,
+                                            isHighlighted = highlightedMessageId == msg.id,
                                             playbackState = playbackState,
                                             onPlayVoice = { viewModel.toggleVoicePlayback(msg) },
                                             onSeekVoice = { fraction -> viewModel.seekVoicePlayback(msg, fraction) },
                                             onCycleVoiceSpeed = { viewModel.cycleVoicePlaybackSpeed() },
                                             onOpenMedia = { previewMediaMessage = msg },
+                                            onJumpToReplySource = { replyId ->
+                                                val targetIndex = msgs.indexOfFirst { it.id == replyId }
+                                                if (targetIndex >= 0) {
+                                                    val scrollPos = (if (hasOlderButton) 1 else 0) + targetIndex
+                                                    coroutineScope.launch {
+                                                        listState.animateScrollToItem(scrollPos)
+                                                        highlightedMessageId = replyId
+                                                        delay(1400L)
+                                                        if (highlightedMessageId == replyId) {
+                                                            highlightedMessageId = null
+                                                        }
+                                                    }
+                                                }
+                                            },
                                             onReply = { viewModel.startReply(msg) },
                                             onForward = { forwardTargetMessage = msg },
                                             onEdit = { viewModel.startEdit(msg) },
@@ -651,44 +742,39 @@ fun ChatDetailScreen(
                     }
                 }
 
-                // Reply or Edit bar
-                AnimatedVisibility(visible = replyingTo != null || editingMessage != null) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surface,
-                        tonalElevation = 2.dp,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .width(4.dp)
-                                    .height(34.dp)
-                                    .clip(RoundedCornerShape(2.dp))
-                                    .background(palette.accentColor)
-                            )
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = if (editingMessage != null) "Editing message" else "Replying to ${replyingTo?.senderName ?: "message"}",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = palette.accentColor
-                                )
-                                Text(
-                                    text = editingMessage?.text ?: replyingTo?.text.orEmpty().ifBlank { "Media attachment" },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            IconButton(onClick = viewModel::cancelReplyOrEdit) {
-                                Icon(Icons.Default.Close, contentDescription = "Cancel")
-                            }
-                        }
-                    }
+                // Reply or Edit bar anchored above text input field
+                val activeReply = replyingTo
+                val activeEdit = editingMessage
+                val anchorTitle = when {
+                    activeEdit != null -> "Editing message"
+                    activeReply != null -> stringResource(
+                        R.string.replying_to_prefix,
+                        ReplyQuoteHelper.resolveAnchorSenderLabel(
+                            senderId = activeReply.senderId,
+                            senderName = activeReply.senderName,
+                            currentUserId = viewModel.currentUserId,
+                            fallbackPeerName = peerUser?.displayName
+                        )
+                    )
+                    else -> ""
                 }
+                val anchorSnippet = when {
+                    activeEdit != null -> activeEdit.text
+                    activeReply != null -> ReplyQuoteHelper.fromChatMessage(activeReply)
+                    else -> ""
+                }
+                val anchorThumbnail = activeReply?.takeIf { it.messageType == MessageType.IMAGE }?.mediaUrl
+
+                ReplyAnchorBar(
+                    visible = activeReply != null || activeEdit != null,
+                    title = anchorTitle,
+                    snippet = anchorSnippet,
+                    thumbnailUrl = anchorThumbnail,
+                    isEditing = activeEdit != null,
+                    bannerTestTag = "chat_reply_preview_banner",
+                    cancelButtonTestTag = "chat_cancel_reply_button",
+                    onCancel = viewModel::cancelReplyOrEdit
+                )
 
                 // Quick Emoji Strip
                 AnimatedVisibility(visible = showEmojiBar) {
@@ -783,6 +869,7 @@ fun ChatDetailScreen(
                                             cursorBrush = SolidColor(palette.accentColor),
                                             modifier = Modifier
                                                 .fillMaxWidth()
+                                                .focusRequester(composerFocusRequester)
                                                 .testTag("chat_message_input")
                                         )
                                     }
@@ -939,6 +1026,43 @@ fun ChatDetailScreen(
         )
     }
 
+    val peerTarget = peerUser?.let { PeerProfileTarget.fromUserProfile(it) }
+        ?: PeerProfileTarget(
+            uid = chatRoom?.peerId(viewModel.currentUserId).orEmpty(),
+            displayName = "Conversation"
+        )
+
+    if (showPeerInfoDialog) {
+        PeerProfileInfoDialog(
+            target = peerTarget,
+            onDismiss = { showPeerInfoDialog = false },
+            onVoiceCall = peerUser?.let { peer ->
+                {
+                    showPeerInfoDialog = false
+                    onStartVoiceCall(peer)
+                }
+            },
+            onVideoCall = peerUser?.let { peer ->
+                {
+                    showPeerInfoDialog = false
+                    onStartVideoCall(peer)
+                }
+            }
+        )
+    }
+
+    if (showPeerFullPhoto) {
+        PeerFullScreenPhotoDialog(
+            displayName = peerTarget.displayName,
+            photoUrl = peerTarget.photoUrl,
+            subtitle = when {
+                peerTarget.online -> "online"
+                peerTarget.lastSeen != null -> "last seen ${DateTimeUtils.formatLastSeen(peerTarget.lastSeen)}"
+                else -> null
+            },
+            onDismiss = { showPeerFullPhoto = false }
+        )
+    }
 }
 
 private fun formatDaySeparator(date: Date?): String? {
@@ -988,11 +1112,13 @@ private fun ChatMessageBubble(
     message: ChatMessage,
     currentUserId: String,
     isMine: Boolean,
+    isHighlighted: Boolean = false,
     playbackState: VoicePlaybackState,
     onPlayVoice: () -> Unit,
     onSeekVoice: (Float) -> Unit,
     onCycleVoiceSpeed: () -> Unit,
     onOpenMedia: () -> Unit,
+    onJumpToReplySource: (String) -> Unit,
     onReply: () -> Unit,
     onForward: () -> Unit,
     onEdit: () -> Unit,
@@ -1029,15 +1155,18 @@ private fun ChatMessageBubble(
                 shape = shape,
                 shadowElevation = 0.8.dp,
                 color = bubbleColor,
+                border = if (isHighlighted) BorderStroke(2.dp, palette.accentColor) else null,
                 modifier = Modifier
                     .widthIn(max = 310.dp)
                     .clip(shape)
                     .combinedClickable(
                         onClick = {
-                            if (message.messageType == MessageType.IMAGE || message.messageType == MessageType.VIDEO) {
-                                onOpenMedia()
-                            } else if (message.messageType == MessageType.VOICE || message.messageType == MessageType.AUDIO) {
-                                onPlayVoice()
+                            if (!message.isDeleted) {
+                                if (message.messageType == MessageType.IMAGE || message.messageType == MessageType.VIDEO) {
+                                    onOpenMedia()
+                                } else if (message.messageType == MessageType.VOICE || message.messageType == MessageType.AUDIO) {
+                                    onPlayVoice()
+                                }
                             }
                         },
                         onLongClick = {
@@ -1047,6 +1176,7 @@ private fun ChatMessageBubble(
                             }
                         }
                     )
+                    .testTag("chat_message_bubble_${message.id}")
             ) {
                 val outerPadH = if (!message.isDeleted && message.messageType == MessageType.IMAGE) 4.dp else 12.dp
                 val outerPadV = if (!message.isDeleted && message.messageType == MessageType.IMAGE) 4.dp else 8.dp
@@ -1061,33 +1191,26 @@ private fun ChatMessageBubble(
                         Spacer(modifier = Modifier.height(2.dp))
                     }
 
-                    if (!message.replyToText.isNullOrBlank()) {
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = Color.Black.copy(alpha = if (isDark) 0.25f else 0.06f),
+                    if (!message.isDeleted && !message.replyToText.isNullOrBlank()) {
+                        QuotedReplyBubbleBlock(
+                            senderName = if (message.replyToId != null && message.senderId == currentUserId && message.replyToSender.isNullOrBlank()) {
+                                "Reply"
+                            } else {
+                                message.replyToSender
+                            },
+                            replyText = message.replyToText,
+                            textColor = textColor,
+                            isDark = isDark,
+                            accentColor = palette.accentColor,
+                            onClick = message.replyToId?.let { sourceId -> { onJumpToReplySource(sourceId) } },
                             modifier = Modifier
-                                .fillMaxWidth()
                                 .padding(
                                     start = if (outerPadH == 4.dp) 4.dp else 0.dp,
                                     end = if (outerPadH == 4.dp) 4.dp else 0.dp,
                                     bottom = 6.dp
                                 )
-                        ) {
-                            Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
-                                Text(
-                                    text = message.replyToSender ?: "Reply",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = palette.accentColor
-                                )
-                                Text(
-                                    text = message.replyToText,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = textColor.copy(alpha = 0.85f),
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
+                                .testTag("chat_message_quoted_reply_${message.id}")
+                        )
                     }
 
                     if (message.isDeleted) {
@@ -1259,9 +1382,10 @@ private fun ChatMessageBubble(
                 onReact = onReact
             ) {
                 DropdownMenuItem(
-                    text = { Text("Reply") },
+                    text = { Text(stringResource(R.string.reply_action)) },
                     leadingIcon = { Icon(Icons.AutoMirrored.Filled.Reply, null) },
-                    onClick = { showMenu = false; onReply() }
+                    onClick = { showMenu = false; onReply() },
+                    modifier = Modifier.testTag("chat_message_reply_action_${message.id}")
                 )
                 DropdownMenuItem(
                     text = { Text("Forward") },

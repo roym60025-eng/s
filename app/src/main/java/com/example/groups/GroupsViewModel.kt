@@ -14,23 +14,33 @@ import com.example.domain.model.UiState
 import com.example.domain.model.UserPrivateSettings
 import com.example.domain.model.UserProfile
 import com.example.messaging.DeliveryStatusPolicy
+import com.example.messaging.TypingIndicatorController
 import com.example.security.unwrapFirestoreError
 import com.example.utils.VoicePlaybackState
 import com.example.utils.VoiceRecorderPlayer
 import com.example.utils.VoiceRecordingState
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class GroupsViewModel(
     val currentUserId: String,
     private val authRepository: AuthAndUserRepository,
@@ -67,9 +77,73 @@ class GroupsViewModel(
     private val _errorMessage = MutableStateFlow<String?>(null)
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
 
+    private val _replyingTo = MutableStateFlow<GroupMessage?>(null)
+    val replyingTo: StateFlow<GroupMessage?> = _replyingTo.asStateFlow()
+
+    fun startReply(message: GroupMessage) {
+        _replyingTo.value = message
+    }
+
+    fun cancelReply() {
+        _replyingTo.value = null
+    }
+
+    private val typingControllers = mutableMapOf<String, TypingIndicatorController>()
+
+    private fun typingControllerFor(groupId: String): TypingIndicatorController =
+        typingControllers.getOrPut(groupId) {
+            TypingIndicatorController(
+                scope = viewModelScope,
+                onSetTyping = { isTyping ->
+                    authRepository.setTypingStatus(isTyping = isTyping, chatId = groupId)
+                }
+            )
+        }
+
+    fun onGroupComposerChanged(groupId: String, text: String) {
+        typingControllerFor(groupId).onComposerTextChanged(text)
+    }
+
+    fun clearGroupTyping(groupId: String, detached: Boolean = false) {
+        typingControllers[groupId]?.clearTyping(detached = detached)
+    }
+
     fun observeGroup(groupId: String): StateFlow<GroupChat?> = groupRepository.observeGroup(groupId)
         .catch { unwrapFirestoreError(it); emit(null) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), null)
+
+    fun observeTypingMembers(groupId: String): StateFlow<List<UserProfile>> =
+        groupRepository.observeGroup(groupId)
+            .map { group -> group?.memberIds?.filter { it != currentUserId }.orEmpty().take(20) }
+            .distinctUntilChanged()
+            .flatMapLatest { peerIds ->
+                if (peerIds.isEmpty()) {
+                    flowOf(emptyList())
+                } else {
+                    combine(
+                        peerIds.map { peerUid ->
+                            authRepository.observeUserProfile(peerUid)
+                                .catch { emit(null) }
+                        }
+                    ) { profiles ->
+                        profiles.filterNotNull().filter { profile ->
+                            profile.typing && (profile.typingChatId == null || profile.typingChatId == groupId)
+                        }
+                    }
+                }
+            }
+            .distinctUntilChangedBy { list ->
+                list.map { it.uid to (it.updatedAt?.toDate()?.time ?: 0L) }
+            }
+            .transformLatest { activeTypers ->
+                emit(activeTypers)
+                if (activeTypers.isNotEmpty()) {
+                    delay(TypingIndicatorController.DEFAULT_STALE_PEER_TIMEOUT_MS)
+                    emit(emptyList())
+                }
+            }
+            .catch { emit(emptyList()) }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
 
     fun observeGroupMessages(groupId: String): StateFlow<UiState<List<GroupMessage>>> =
         groupRepository.observeGroupMessages(groupId)
@@ -127,17 +201,23 @@ class GroupsViewModel(
         text: String,
         replyTo: GroupMessage? = null
     ) {
+        val activeReply = replyTo ?: _replyingTo.value
+        _replyingTo.value = null
         val senderName = currentUser.value?.displayName?.takeIf { it.isNotBlank() }
             ?: authRepository.currentUser()?.displayName?.takeIf { it.isNotBlank() }
             ?: "Member"
+        val wasTyping = typingControllers[group.id]?.onMessageSent() == true
         viewModelScope.launch {
+            if (wasTyping) {
+                authRepository.setTypingStatus(isTyping = false, chatId = null)
+            }
             groupRepository.sendGroupMessage(
                 groupId = group.id,
                 memberIds = group.memberIds,
                 senderName = senderName,
                 type = MessageType.TEXT,
                 text = text,
-                replyTo = replyTo
+                replyTo = activeReply
             ).onFailure { _errorMessage.value = it.localizedMessage ?: "Failed to send message." }
         }
     }
@@ -147,8 +227,11 @@ class GroupsViewModel(
         groupSnapshot: GroupChat?,
         uri: Uri,
         type: MessageType,
-        caption: String = ""
+        caption: String = "",
+        replyTo: GroupMessage? = null
     ) {
+        val activeReply = replyTo ?: _replyingTo.value
+        _replyingTo.value = null
         _uploadProgress.value = 0.05f
         _uploadingPreviewUri.value = if (type == MessageType.IMAGE) uri else null
         viewModelScope.launch {
@@ -179,7 +262,8 @@ class GroupsViewModel(
                             text = caption,
                             mediaUrl = prog.downloadUrl,
                             mediaName = prog.fileName,
-                            mediaSizeBytes = prog.sizeBytes
+                            mediaSizeBytes = prog.sizeBytes,
+                            replyTo = activeReply
                         ).onFailure {
                             _errorMessage.value = it.localizedMessage ?: "Failed to send photo to group."
                         }
@@ -213,9 +297,11 @@ class GroupsViewModel(
     }
 
     fun stopAndSendVoiceRecording(group: GroupChat, replyTo: GroupMessage? = null) {
+        val activeReply = replyTo ?: _replyingTo.value
+        _replyingTo.value = null
         voiceRecorderPlayer.stopRecording().fold(
             onSuccess = { (file, durationMs) ->
-                sendGroupVoiceFile(group, file, durationMs, replyTo)
+                sendGroupVoiceFile(group, file, durationMs, activeReply)
             },
             onFailure = { err ->
                 _errorMessage.value = err.localizedMessage ?: "Voice recording was too short."
@@ -287,6 +373,38 @@ class GroupsViewModel(
         }
     }
 
+    fun deleteGroupMessageForEveryone(groupId: String, message: GroupMessage) {
+        viewModelScope.launch {
+            val groupName = withTimeoutOrNull(800L) {
+                groupRepository.observeGroup(groupId).first()?.name
+            }
+            groupRepository.deleteGroupMessageForEveryone(
+                groupId = groupId,
+                messageId = message.id,
+                deletedMessage = message,
+                groupName = groupName
+            ).onFailure {
+                _errorMessage.value = it.localizedMessage ?: "Failed to delete message for everyone."
+            }
+        }
+    }
+
+    fun deleteGroupMessageForMe(groupId: String, message: GroupMessage) {
+        viewModelScope.launch {
+            val groupName = withTimeoutOrNull(800L) {
+                groupRepository.observeGroup(groupId).first()?.name
+            }
+            groupRepository.deleteGroupMessageForMe(
+                groupId = groupId,
+                messageId = message.id,
+                deletedMessage = message,
+                groupName = groupName
+            ).onFailure {
+                _errorMessage.value = it.localizedMessage ?: "Failed to delete message."
+            }
+        }
+    }
+
     fun markGroupMessagesAsRead(groupId: String, messages: List<GroupMessage>) {
         val readReceiptsEnabled = privateSettings.value?.readReceiptsEnabled ?: true
         val targetIds = DeliveryStatusPolicy.resolveGroupReadReceiptMessageIds(
@@ -354,6 +472,7 @@ class GroupsViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        typingControllers.values.forEach { it.clearTyping(detached = true) }
         voiceRecorderPlayer.cancelRecording()
         voiceRecorderPlayer.stopPlayback()
     }

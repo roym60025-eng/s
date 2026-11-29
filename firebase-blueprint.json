@@ -11,6 +11,8 @@
         "about": { "type": "string" },
         "online": { "type": "boolean" },
         "discoverable": { "type": "boolean" },
+        "typing": { "type": "boolean" },
+        "typingChatId": { "type": "string" },
         "lastSeen": { "type": "string", "format": "date-time", "description": "Server timestamp" },
         "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
         "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
@@ -132,6 +134,7 @@
         "readBy": { "type": "array" },
         "editedAt": { "type": "string", "format": "date-time" },
         "deletedAt": { "type": "string", "format": "date-time" },
+        "deletedFor": { "type": "array" },
         "timestamp": { "type": "string", "format": "date-time", "description": "Server timestamp" },
         "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
       },
@@ -230,6 +233,59 @@
         "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
       },
       "required": ["uid", "displayName", "createdAt", "updatedAt"]
+    },
+    "AdminMember": {
+      "title": "AdminMember",
+      "description": "Delegated app admin granted access by the super-admin to view audit logs and user directory.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "displayName": { "type": "string" },
+        "email": { "type": "string" },
+        "addedBy": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": ["uid", "displayName", "addedBy", "createdAt", "updatedAt"]
+    },
+    "AuditLogEntry": {
+      "title": "AuditLogEntry",
+      "description": "Immutable append-only activity log recording user logins and message/photo/account deletions.",
+      "type": "object",
+      "properties": {
+        "actorUid": { "type": "string" },
+        "actorName": { "type": "string" },
+        "actorEmail": { "type": "string" },
+        "actorPhone": { "type": "string" },
+        "actorPhotoUrl": { "type": "string" },
+        "category": { "type": "string", "enum": ["LOGIN", "DELETE"] },
+        "actionType": {
+          "type": "string",
+          "enum": [
+            "GOOGLE_SIGN_IN",
+            "GOOGLE_AUTO_SIGN_IN",
+            "PHONE_SIGN_IN",
+            "SESSION_OPENED",
+            "DELETE_CHAT_MESSAGE",
+            "DELETE_CHAT_PHOTO",
+            "DELETE_GROUP_MESSAGE_EVERYONE",
+            "DELETE_GROUP_PHOTO_EVERYONE",
+            "DELETE_GROUP_MESSAGE_FOR_ME",
+            "DELETE_GROUP_PHOTO_FOR_ME",
+            "DELETE_GROUP",
+            "DELETE_PROFILE_PHOTO",
+            "DELETE_CONTACT",
+            "DELETE_ACCOUNT"
+          ]
+        },
+        "targetType": { "type": "string" },
+        "targetId": { "type": "string" },
+        "targetName": { "type": "string" },
+        "previewText": { "type": "string" },
+        "deviceInfo": { "type": "string" },
+        "timestamp": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": ["actorUid", "actorName", "category", "actionType", "timestamp"]
     }
   },
   "firestore": {
@@ -276,6 +332,14 @@
     "/calls/{callId}/signals/{pairId}": {
       "schema": { "$ref": "#/entities/GroupCallSignal" },
       "description": "Pairwise WebRTC mesh signaling documents for multi-party group calls"
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminMember" },
+      "description": "Authorized admin roster managed by the super-admin"
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLogEntry" },
+      "description": "Immutable login and deletion audit log stream for the admin panel"
     }
   }
 }

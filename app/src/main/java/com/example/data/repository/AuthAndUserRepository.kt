@@ -11,6 +11,7 @@ import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import com.example.BuildConfig
+import com.example.domain.model.AuditActionType
 import com.example.domain.model.ContactAddedVia
 import com.example.domain.model.PhoneLookupEntry
 import com.example.domain.model.SavedContact
@@ -66,7 +67,9 @@ sealed interface PhoneOtpEvent {
 
 class AuthAndUserRepository(
     private val db: FirebaseFirestore,
-    private val auth: FirebaseAuth = Firebase.auth
+    private val auth: FirebaseAuth = Firebase.auth,
+    private val auditLogRepository: AuditLogRepository? = null,
+    private val isOnline: () -> Boolean = { true }
 ) {
     fun authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
         val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
@@ -106,6 +109,9 @@ class AuthAndUserRepository(
             if (result is CustomCredential && result.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                 val token = GoogleIdTokenCredential.createFrom(result.data).idToken
                 auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
+                runCatching {
+                    auditLogRepository?.logLogin(AuditActionType.GOOGLE_AUTO_SIGN_IN, "Google Auto Sign-In")
+                }
                 true
             } else {
                 false
@@ -132,6 +138,9 @@ class AuthAndUserRepository(
                 ).await()
                 val user = authResult.user
                     ?: return Result.failure(IllegalStateException("Google Sign-In returned empty user."))
+                runCatching {
+                    auditLogRepository?.logLogin(AuditActionType.GOOGLE_SIGN_IN, "Google Sign-In")
+                }
                 Result.success(user)
             } else {
                 Result.failure(IllegalStateException("Unexpected credential type received."))
@@ -265,7 +274,11 @@ class AuthAndUserRepository(
                 auth.signInWithCredential(credential).await().user
                     ?: return Result.failure(IllegalStateException("Phone sign-in failed."))
             }
-            Result.success(user)
+            Result.success(user).also {
+                runCatching {
+                    auditLogRepository?.logLogin(AuditActionType.PHONE_SIGN_IN, "Phone OTP Sign-In")
+                }
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -396,6 +409,7 @@ class AuthAndUserRepository(
                     "about" to cleanAbout,
                     "online" to true,
                     "discoverable" to discoverable,
+                    "typing" to false,
                     "lastSeen" to FieldValue.serverTimestamp(),
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
@@ -505,6 +519,7 @@ class AuthAndUserRepository(
                     "about" to "",
                     "online" to true,
                     "discoverable" to true,
+                    "typing" to false,
                     "lastSeen" to FieldValue.serverTimestamp(),
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
@@ -530,6 +545,17 @@ class AuthAndUserRepository(
                     phoneNumber = phone,
                     forcePhotoUpdate = true
                 )
+            }
+            if (trimmed == null) {
+                runCatching {
+                    auditLogRepository?.logDeletion(
+                        actionType = AuditActionType.DELETE_PROFILE_PHOTO,
+                        targetType = "PHOTO",
+                        targetId = uid,
+                        targetName = displayNameForLookup,
+                        previewText = "Removed profile photo"
+                    )
+                }
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -617,17 +643,51 @@ class AuthAndUserRepository(
             val docRef = db.collection("users").document(uid)
             val snap = docRef.get().await()
             if (snap.exists()) {
-                docRef.update(
-                    mapOf(
-                        "online" to online,
-                        "lastSeen" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
+                val updates = mutableMapOf<String, Any?>(
+                    "online" to online,
+                    "lastSeen" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                if (!online) {
+                    updates["typing"] = false
+                    updates["typingChatId"] = null
+                }
+                docRef.update(updates).await()
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun setTypingStatus(isTyping: Boolean, chatId: String? = null): Result<Unit> {
+        val uid = auth.currentUser?.uid ?: return Result.success(Unit)
+        if (!isOnline()) return Result.success(Unit)
+        val path = "users/$uid"
+        return try {
+            val targetChatId = if (isTyping) chatId?.takeIf { it.isNotBlank() }?.take(128) else null
+            db.collection("users").document(uid)
+                .update(
+                    mapOf(
+                        "typing" to isTyping,
+                        "typingChatId" to targetChatId,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                .await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: FirebaseFirestoreException) {
+            if (e.code == FirebaseFirestoreException.Code.NOT_FOUND) {
+                Result.success(Unit)
+            } else {
+                handleFirestoreError(e, OperationType.UPDATE, path)
+                Result.failure(e)
+            }
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.UPDATE, path)
             Result.failure(e)
@@ -694,6 +754,7 @@ class AuthAndUserRepository(
         return try {
             withContext(NonCancellable) {
                 try {
+                    auditLogRepository?.clearSessionMarker()
                     updatePresence(false)
                 } catch (_: Exception) {
                 }
@@ -717,6 +778,17 @@ class AuthAndUserRepository(
         val uid = user.uid
         return try {
             withContext(NonCancellable) {
+                runCatching {
+                    auditLogRepository?.logDeletion(
+                        actionType = AuditActionType.DELETE_ACCOUNT,
+                        targetType = "ACCOUNT",
+                        targetId = uid,
+                        targetName = user.displayName ?: user.email ?: uid,
+                        previewText = "Permanently deleted account",
+                        waitForServerAck = true
+                    )
+                    auditLogRepository?.clearSessionMarker()
+                }
                 try {
                     db.collection("users").document(uid).collection("private").document("settings").delete().await()
                 } catch (e: Exception) {
@@ -890,6 +962,14 @@ class AuthAndUserRepository(
         val path = "users/$uid/contacts/$contactUid"
         return try {
             db.document(path).delete().await()
+            runCatching {
+                auditLogRepository?.logDeletion(
+                    actionType = AuditActionType.DELETE_CONTACT,
+                    targetType = "CONTACT",
+                    targetId = contactUid,
+                    previewText = "Removed saved contact"
+                )
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e

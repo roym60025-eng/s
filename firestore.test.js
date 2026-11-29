@@ -46,6 +46,8 @@ test("Unauthenticated requests are denied across all collections", async () => {
   await assertFails(unauthDb.collection("groups").get());
   await assertFails(unauthDb.collection("statuses").get());
   await assertFails(unauthDb.collection("calls").get());
+  await assertFails(unauthDb.collection("auditLogs").get());
+  await assertFails(unauthDb.collection("admins").get());
 });
 
 test("Users: public profile create/update & strict owner-only private PII isolation", async () => {
@@ -83,6 +85,27 @@ test("Users: public profile create/update & strict owner-only private PII isolat
   await assertSucceeds(sonaliDb.collection("users").where("discoverable", "==", true).get());
   await assertFails(sonaliDb.collection("users").doc(MANOJ_UID).collection("private").doc("settings").get());
   await assertFails(sonaliDb.collection("users").doc(MANOJ_UID).update({ displayName: "Hacked" }));
+  // Owner can update real-time typing status on user doc; peer cannot
+  await assertSucceeds(
+    manojDb.collection("users").doc(MANOJ_UID).update({
+      typing: true,
+      typingChatId: `${MANOJ_UID}_${SONALI_UID}`,
+      updatedAt: new Date(Date.now() - 600),
+    })
+  );
+  await assertSucceeds(
+    manojDb.collection("users").doc(MANOJ_UID).update({
+      typing: false,
+      typingChatId: null,
+      updatedAt: new Date(Date.now() - 400),
+    })
+  );
+  await assertFails(
+    sonaliDb.collection("users").doc(MANOJ_UID).update({
+      typing: true,
+      updatedAt: new Date(Date.now() - 300),
+    })
+  );
   // Shadow field rejected
   await assertFails(manojDb.collection("users").doc(MANOJ_UID).update({ isAdmin: true, updatedAt: new Date(Date.now() - 500) }));
 });
@@ -438,5 +461,179 @@ test("Groups & Group Messages: readBy receipts and reactions for members only", 
       updatedAt: new Date(Date.now() - 300),
     })
   );
+
+  // Sonali (member) can delete-for-me on gmsg_1, cannot spoof another UID or delete-for-everyone as non-admin
+  await assertSucceeds(
+    sonaliDb.collection("groups").doc(groupId).collection("messages").doc("gmsg_1").update({
+      deletedFor: [SONALI_UID],
+      updatedAt: new Date(Date.now() - 250),
+    })
+  );
+  await assertFails(
+    sonaliDb.collection("groups").doc(groupId).collection("messages").doc("gmsg_1").update({
+      deletedFor: [MANOJ_UID],
+      updatedAt: new Date(Date.now() - 220),
+    })
+  );
+  await assertFails(
+    sonaliDb.collection("groups").doc(groupId).collection("messages").doc("gmsg_1").update({
+      text: "This message was deleted",
+      deletedAt: new Date(Date.now() - 200),
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+
+  // Sonali sends a photo; Manoj (group admin) can delete the photo for everyone and clear mediaUrl
+  await assertSucceeds(
+    sonaliDb.collection("groups").doc(groupId).collection("messages").doc("gphoto_1").set({
+      groupId,
+      senderId: SONALI_UID,
+      senderName: "Sonali",
+      memberIds: [MANOJ_UID, SONALI_UID],
+      type: "IMAGE",
+      text: "Picnic",
+      mediaUrl: "https://example.com/pic.jpg",
+      mediaName: "pic.jpg",
+      reactions: {},
+      readBy: [],
+      deletedFor: [],
+      timestamp: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    manojDb.collection("groups").doc(groupId).collection("messages").doc("gphoto_1").update({
+      text: "This message was deleted",
+      mediaUrl: null,
+      mediaName: null,
+      deletedAt: new Date(Date.now() - 150),
+      updatedAt: new Date(Date.now() - 150),
+    })
+  );
+
+  // Manoj sends a photo and deletes his own photo for everyone
+  await assertSucceeds(
+    manojDb.collection("groups").doc(groupId).collection("messages").doc("gphoto_2").set({
+      groupId,
+      senderId: MANOJ_UID,
+      senderName: "Manoj",
+      memberIds: [MANOJ_UID, SONALI_UID],
+      type: "IMAGE",
+      text: "",
+      mediaUrl: "https://example.com/selfie.jpg",
+      reactions: {},
+      readBy: [],
+      deletedFor: [],
+      timestamp: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    manojDb.collection("groups").doc(groupId).collection("messages").doc("gphoto_2").update({
+      text: "This message was deleted",
+      mediaUrl: null,
+      deletedAt: new Date(Date.now() - 100),
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
 });
 
+test("Admin Panel & Audit Logs: append-only logging, non-admin isolation, and super-admin/delegated admin RBAC", async () => {
+  const OWNER_UID = "owner_admin_uid";
+  const ownerDb = testEnv.authenticatedContext(OWNER_UID, {
+    email: "roym60025@gmail.com",
+    email_verified: true,
+  }).firestore();
+  const manojDb = testEnv.authenticatedContext(MANOJ_UID, {
+    email: "manoj@example.com",
+    email_verified: true,
+  }).firestore();
+  const sonaliDb = testEnv.authenticatedContext(SONALI_UID).firestore();
+  const now = new Date(Date.now() - 1500);
+
+  // Manoj logs his own login and deletion events
+  await assertSucceeds(
+    manojDb.collection("auditLogs").doc("log_login_1").set({
+      actorUid: MANOJ_UID,
+      actorName: "Manoj",
+      actorEmail: "manoj@example.com",
+      category: "LOGIN",
+      actionType: "GOOGLE_SIGN_IN",
+      deviceInfo: "Pixel 8 • Android 15",
+      timestamp: now,
+    })
+  );
+  await assertSucceeds(
+    manojDb.collection("auditLogs").doc("log_delete_1").set({
+      actorUid: MANOJ_UID,
+      actorName: "Manoj",
+      category: "DELETE",
+      actionType: "DELETE_GROUP_PHOTO_EVERYONE",
+      targetType: "PHOTO",
+      targetId: "gphoto_1",
+      targetName: "Group: Family",
+      previewText: "Photo: picnic.jpg",
+      timestamp: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Spoofing actorUid or tampering with existing audit logs fails
+  await assertFails(
+    sonaliDb.collection("auditLogs").doc("log_spoof").set({
+      actorUid: MANOJ_UID,
+      actorName: "Manoj",
+      category: "LOGIN",
+      actionType: "GOOGLE_SIGN_IN",
+      timestamp: now,
+    })
+  );
+  await assertFails(
+    manojDb.collection("auditLogs").doc("log_login_1").update({
+      actorName: "Tampered",
+    })
+  );
+
+  // Regular users cannot read auditLogs or self-elevate to /admins
+  await assertFails(manojDb.collection("auditLogs").get());
+  await assertFails(manojDb.collection("auditLogs").doc("log_login_1").get());
+  await assertFails(manojDb.collection("auditLogs").doc("log_login_1").delete());
+  await assertFails(
+    manojDb.collection("admins").doc(MANOJ_UID).set({
+      uid: MANOJ_UID,
+      displayName: "Manoj",
+      addedBy: MANOJ_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Super-admin (roym60025@gmail.com) can read all auditLogs and delegate admin access to Sonali
+  await assertSucceeds(ownerDb.collection("auditLogs").get());
+  await assertSucceeds(
+    ownerDb.collection("admins").doc(SONALI_UID).set({
+      uid: SONALI_UID,
+      displayName: "Sonali",
+      addedBy: OWNER_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Sonali (now delegated admin) can read her own admin doc and auditLogs, but cannot promote others
+  await assertSucceeds(sonaliDb.collection("admins").doc(SONALI_UID).get());
+  await assertSucceeds(sonaliDb.collection("auditLogs").get());
+  await assertFails(
+    sonaliDb.collection("admins").doc(MANOJ_UID).set({
+      uid: MANOJ_UID,
+      displayName: "Manoj",
+      addedBy: SONALI_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Super-admin can remove delegated admin and delete an audit log entry
+  await assertSucceeds(ownerDb.collection("admins").doc(SONALI_UID).delete());
+  await assertFails(sonaliDb.collection("auditLogs").get());
+  await assertSucceeds(ownerDb.collection("auditLogs").doc("log_delete_1").delete());
+});

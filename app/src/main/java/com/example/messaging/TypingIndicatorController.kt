@@ -60,16 +60,17 @@ class TypingIndicatorController(
     }
 
     /**
-     * Marks local typing as cleared without issuing an extra Firestore write when
-     * sending a message already removes the sender atomically from typingUserIds.
+     * Marks local typing as cleared and returns whether a remote typing flag was active.
      */
-    fun onMessageSent() {
+    fun onMessageSent(): Boolean {
+        val wasActive = isLocalTypingSent
         debounceJob?.cancel()
         debounceJob = null
         writeJob?.cancel()
         writeJob = null
         isLocalTypingSent = false
         lastTypingWriteMs = null
+        return wasActive
     }
 
     fun clearTyping(detached: Boolean = false, forceRemoteClear: Boolean = false) {

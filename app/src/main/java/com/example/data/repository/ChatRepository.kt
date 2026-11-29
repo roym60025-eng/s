@@ -1,10 +1,12 @@
 package com.example.data.repository
 
+import com.example.domain.model.AuditActionType
 import com.example.domain.model.ChatMessage
 import com.example.domain.model.ChatRoom
 import com.example.domain.model.DeliveryStatus
 import com.example.domain.model.MessageType
 import com.example.messaging.DeliveryStatusPolicy
+import com.example.messaging.ReplyQuoteHelper
 import com.example.security.InputValidator
 import com.example.security.OperationType
 import com.example.security.awaitQueuedWrite
@@ -34,6 +36,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 class ChatRepository(
     private val db: FirebaseFirestore,
     private val auth: FirebaseAuth = Firebase.auth,
+    private val auditLogRepository: AuditLogRepository? = null,
     private val isOnline: () -> Boolean = { true }
 ) {
     private fun requireUserId(): String =
@@ -198,6 +201,7 @@ class ChatRepository(
         mediaSizeBytes: Long? = null,
         voiceDurationMs: Long? = null,
         replyTo: ChatMessage? = null,
+        replySenderFallback: String? = null,
         forwarded: Boolean = false
     ): Result<Unit> {
         var path = "chats/$chatId/messages"
@@ -222,9 +226,15 @@ class ChatRepository(
                 "mediaName" to mediaName?.take(255),
                 "mediaSizeBytes" to mediaSizeBytes,
                 "voiceDurationMs" to voiceDurationMs,
-                "replyToId" to replyTo?.id,
-                "replyToText" to replyTo?.text?.take(300),
-                "replyToSender" to replyTo?.senderName?.take(80),
+                "replyToId" to replyTo?.id?.take(128),
+                "replyToText" to replyTo?.let { ReplyQuoteHelper.fromChatMessage(it) },
+                "replyToSender" to replyTo?.let {
+                    ReplyQuoteHelper.resolvePersistedReplySender(
+                        senderId = it.senderId,
+                        senderName = it.senderName,
+                        fallbackName = replySenderFallback
+                    )
+                },
                 "forwarded" to forwarded,
                 "deliveryStatus" to DeliveryStatus.SENT.name,
                 "readBy" to emptyList<String>(),
@@ -456,11 +466,16 @@ class ChatRepository(
         }
     }
 
-    suspend fun deleteMessageForEveryone(chatId: String, messageId: String): Result<Unit> {
+    suspend fun deleteMessageForEveryone(
+        chatId: String,
+        messageId: String,
+        deletedMessage: ChatMessage? = null,
+        peerName: String? = null
+    ): Result<Unit> {
         val path = "chats/$chatId/messages/$messageId"
         return try {
             requireUserId()
-            awaitQueuedWrite(
+            val result = awaitQueuedWrite(
                 task = db.document(path).update(
                     mapOf(
                         "text" to "This message was deleted",
@@ -472,6 +487,27 @@ class ChatRepository(
                 path = path,
                 isOnline = isOnline()
             )
+            if (result.isSuccess) {
+                val isPhoto = deletedMessage?.messageType == MessageType.IMAGE
+                val snippet = when {
+                    deletedMessage == null -> "Deleted message"
+                    isPhoto && deletedMessage.text.isNotBlank() -> "Photo: ${deletedMessage.text.take(120)}"
+                    isPhoto -> "Photo${deletedMessage.mediaName?.let { ": $it" } ?: ""}"
+                    deletedMessage.messageType == MessageType.VOICE -> "Voice message"
+                    deletedMessage.text.isNotBlank() -> deletedMessage.text.take(200)
+                    else -> deletedMessage.mediaName ?: deletedMessage.messageType.name
+                }
+                runCatching {
+                    auditLogRepository?.logDeletion(
+                        actionType = if (isPhoto) AuditActionType.DELETE_CHAT_PHOTO else AuditActionType.DELETE_CHAT_MESSAGE,
+                        targetType = if (isPhoto) "PHOTO" else "MESSAGE",
+                        targetId = messageId,
+                        targetName = peerName?.takeIf { it.isNotBlank() }?.let { "Chat with $it" } ?: "Direct Chat",
+                        previewText = snippet
+                    )
+                }
+            }
+            result
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

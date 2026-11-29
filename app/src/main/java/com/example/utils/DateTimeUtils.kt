@@ -10,10 +10,16 @@ object DateTimeUtils {
     private val timeFormat = SimpleDateFormat("h:mm a", Locale.getDefault())
     private val dayTimeFormat = SimpleDateFormat("EEE, h:mm a", Locale.getDefault())
     private val dateFormat = SimpleDateFormat("MMM d", Locale.getDefault())
+    private val auditDateTimeFormat = SimpleDateFormat("MMM d, h:mm a", Locale.getDefault())
 
     fun formatMessageTime(timestamp: Timestamp?): String {
         val date = timestamp?.toDate() ?: return "Now"
         return timeFormat.format(date)
+    }
+
+    fun formatAuditDateTime(timestamp: Timestamp?): String {
+        val date = timestamp?.toDate() ?: return "Just now"
+        return auditDateTimeFormat.format(date)
     }
 
     fun formatChatListTime(timestamp: Timestamp?): String {

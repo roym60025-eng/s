@@ -13,32 +13,37 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.RotateRight
 import androidx.compose.material.icons.filled.ZoomIn
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -58,6 +63,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -112,245 +118,273 @@ fun ChatMediaSendPreviewDialog(
     var rotationDegrees by remember(preview.uri) { mutableIntStateOf(0) }
     var isPreparing by remember(preview.uri) { mutableStateOf(false) }
     val palette = AppThemeTokens.current
+    val sendButtonColor = remember(palette.buttonColor, palette.accentColor) {
+        if (palette.buttonColor.luminance() < 0.06f) palette.accentColor else palette.buttonColor
+    }
 
-    Surface(
+    Scaffold(
         modifier = Modifier.fillMaxSize(),
-        color = Color.Black
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .windowInsetsPadding(WindowInsets.safeDrawing)
-                .imePadding()
-        ) {
-            // Top Header Toolbar
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(Color(0xFF0B141A).copy(alpha = 0.92f))
-                    .padding(horizontal = 8.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(
-                    onClick = onDismiss,
-                    enabled = !isPreparing,
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag("media_preview_close_button")
-                ) {
-                    Icon(
-                        Icons.Default.Close,
-                        contentDescription = stringResource(R.string.media_preview_cancel),
-                        tint = Color.White
-                    )
-                }
-                Spacer(modifier = Modifier.width(4.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = recipientName.ifBlank { stringResource(R.string.media_preview_title) },
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = Color.White,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = if (preview.type == MessageType.VIDEO) "Video preview" else "Photo preview",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color.White.copy(alpha = 0.72f)
-                    )
-                }
-
-                if (preview.type == MessageType.IMAGE) {
-                    IconButton(
-                        onClick = { rotationDegrees = (rotationDegrees + 90) % 360 },
-                        enabled = !isPreparing,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("media_preview_rotate_button")
-                    ) {
-                        Icon(
-                            Icons.Default.RotateRight,
-                            contentDescription = "Rotate photo",
-                            tint = Color.White
-                        )
-                    }
-                }
-
-                if (onChangeMedia != null) {
-                    IconButton(
-                        onClick = onChangeMedia,
-                        enabled = !isPreparing,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("media_preview_change_button")
-                    ) {
-                        Icon(
-                            Icons.Default.PhotoLibrary,
-                            contentDescription = "Choose another",
-                            tint = Color.White
-                        )
-                    }
-                }
-            }
-
-            // Bounded Media Preview Stage (never collides with top or bottom options)
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .clipToBounds()
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                if (preview.type == MessageType.VIDEO) {
-                    AndroidView(
-                        factory = { ctx ->
-                            VideoView(ctx).apply {
-                                setVideoURI(preview.uri)
-                                setOnPreparedListener { mp ->
-                                    mp.isLooping = true
-                                    start()
-                                }
-                            }
-                        },
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    AsyncImage(
-                        model = preview.uri,
-                        contentDescription = stringResource(R.string.media_preview_cd),
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer {
-                                rotationZ = rotationDegrees.toFloat()
-                            }
-                    )
-                }
-            }
-
-            // Bottom WhatsApp-style Controls & Caption Dock
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(Color(0xFF0B141A).copy(alpha = 0.94f))
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+        containerColor = Color.Black,
+        contentWindowInsets = WindowInsets.safeDrawing.only(
+            WindowInsetsSides.Top + WindowInsetsSides.Horizontal
+        ),
+        topBar = {
+            Surface(
+                color = Color(0xFF0B141A).copy(alpha = 0.94f),
+                modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .windowInsetsPadding(
+                            WindowInsets.safeDrawing.only(
+                                WindowInsetsSides.Top + WindowInsetsSides.Horizontal
+                            )
+                        )
+                        .padding(horizontal = 8.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = Color(0xFF1F2C34)
+                    IconButton(
+                        onClick = onDismiss,
+                        enabled = !isPreparing,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("media_preview_close_button")
                     ) {
+                        Icon(
+                            Icons.Default.Close,
+                            contentDescription = stringResource(R.string.media_preview_cancel),
+                            tint = Color.White
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "> ${recipientName.ifBlank { "Chat" }}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = Color.White.copy(alpha = 0.9f),
+                            text = recipientName.ifBlank { stringResource(R.string.media_preview_title) },
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = Color.White,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = if (preview.type == MessageType.VIDEO) "Video preview" else "Photo preview",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.White.copy(alpha = 0.72f)
                         )
                     }
 
-                    if (preview.type == MessageType.IMAGE && rotationDegrees != 0) {
-                        Surface(
-                            shape = RoundedCornerShape(50),
-                            color = palette.accentColor.copy(alpha = 0.22f),
+                    if (preview.type == MessageType.IMAGE) {
+                        IconButton(
+                            onClick = { rotationDegrees = (rotationDegrees + 90) % 360 },
+                            enabled = !isPreparing,
                             modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .clickable { rotationDegrees = 0 }
+                                .minimumInteractiveComponentSize()
+                                .testTag("media_preview_rotate_button")
                         ) {
-                            Text(
-                                text = "Rotated ${rotationDegrees}° · Reset",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = Color.White,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
-                            )
-                        }
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.Bottom
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(26.dp),
-                        color = Color(0xFF1F2C34),
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 18.dp, vertical = 13.dp),
-                            contentAlignment = Alignment.CenterStart
-                        ) {
-                            if (caption.isEmpty()) {
-                                Text(
-                                    text = stringResource(R.string.media_preview_caption_hint),
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = Color.White.copy(alpha = 0.65f)
-                                )
-                            }
-                            BasicTextField(
-                                value = caption,
-                                onValueChange = { caption = it },
-                                enabled = !isPreparing,
-                                maxLines = 4,
-                                textStyle = MaterialTheme.typography.bodyLarge.copy(color = Color.White),
-                                cursorBrush = SolidColor(palette.accentColor),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("media_preview_caption_input")
-                            )
-                        }
-                    }
-                    Spacer(modifier = Modifier.width(10.dp))
-                    IconButton(
-                        onClick = {
-                            if (isPreparing) return@IconButton
-                            val cleanCaption = caption.trim()
-                            if (preview.type == MessageType.IMAGE && rotationDegrees != 0 && onConfirmSendUri != null) {
-                                isPreparing = true
-                                scope.launch {
-                                    val rotatedUri = withContext(Dispatchers.IO) {
-                                        writeRotatedPreviewImage(context, preview.uri, rotationDegrees)
-                                    } ?: preview.uri
-                                    isPreparing = false
-                                    onConfirmSendUri(rotatedUri, cleanCaption)
-                                }
-                            } else {
-                                onConfirmSend(cleanCaption)
-                            }
-                        },
-                        enabled = !isPreparing,
-                        modifier = Modifier
-                            .size(50.dp)
-                            .clip(CircleShape)
-                            .background(palette.buttonColor)
-                            .testTag("media_preview_send_button")
-                    ) {
-                        if (isPreparing) {
-                            CircularProgressIndicator(
-                                color = Color.White,
-                                strokeWidth = 2.5.dp,
-                                modifier = Modifier.size(22.dp)
-                            )
-                        } else {
                             Icon(
-                                Icons.AutoMirrored.Filled.Send,
-                                contentDescription = stringResource(R.string.media_preview_send_cd),
+                                Icons.Default.RotateRight,
+                                contentDescription = "Rotate photo",
+                                tint = Color.White
+                            )
+                        }
+                    }
+
+                    if (onChangeMedia != null) {
+                        IconButton(
+                            onClick = onChangeMedia,
+                            enabled = !isPreparing,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("media_preview_change_button")
+                        ) {
+                            Icon(
+                                Icons.Default.PhotoLibrary,
+                                contentDescription = "Choose another",
                                 tint = Color.White
                             )
                         }
                     }
                 }
+            }
+        },
+        bottomBar = {
+            Surface(
+                color = Color(0xFF0B141A).copy(alpha = 0.96f),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .windowInsetsPadding(
+                            WindowInsets.safeDrawing.only(
+                                WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal
+                            )
+                        )
+                        .padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = Color(0xFF1F2C34)
+                        ) {
+                            Text(
+                                text = "> ${recipientName.ifBlank { "Chat" }}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color.White.copy(alpha = 0.9f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                            )
+                        }
+
+                        if (preview.type == MessageType.IMAGE && rotationDegrees != 0) {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = palette.accentColor.copy(alpha = 0.22f),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .clickable { rotationDegrees = 0 }
+                            ) {
+                                Text(
+                                    text = "Rotated ${rotationDegrees}° · Reset",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Color.White,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(26.dp),
+                            color = Color(0xFF1F2C34),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 18.dp, vertical = 13.dp),
+                                contentAlignment = Alignment.CenterStart
+                            ) {
+                                if (caption.isEmpty()) {
+                                    Text(
+                                        text = stringResource(R.string.media_preview_caption_hint),
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = Color.White.copy(alpha = 0.65f)
+                                    )
+                                }
+                                BasicTextField(
+                                    value = caption,
+                                    onValueChange = { caption = it },
+                                    enabled = !isPreparing,
+                                    maxLines = 4,
+                                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = Color.White),
+                                    cursorBrush = SolidColor(palette.accentColor),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("media_preview_caption_input")
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Button(
+                            onClick = {
+                                if (isPreparing) return@Button
+                                val cleanCaption = caption.trim()
+                                if (preview.type == MessageType.IMAGE && rotationDegrees != 0 && onConfirmSendUri != null) {
+                                    isPreparing = true
+                                    scope.launch {
+                                        val rotatedUri = withContext(Dispatchers.IO) {
+                                            writeRotatedPreviewImage(context, preview.uri, rotationDegrees)
+                                        } ?: preview.uri
+                                        isPreparing = false
+                                        onConfirmSendUri(rotatedUri, cleanCaption)
+                                    }
+                                } else {
+                                    onConfirmSend(cleanCaption)
+                                }
+                            },
+                            enabled = !isPreparing,
+                            shape = RoundedCornerShape(25.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = sendButtonColor,
+                                contentColor = Color.White,
+                                disabledContainerColor = sendButtonColor.copy(alpha = 0.6f),
+                                disabledContentColor = Color.White.copy(alpha = 0.8f)
+                            ),
+                            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 12.dp),
+                            modifier = Modifier
+                                .heightIn(min = 50.dp)
+                                .testTag("media_preview_send_button")
+                        ) {
+                            if (isPreparing) {
+                                CircularProgressIndicator(
+                                    color = Color.White,
+                                    strokeWidth = 2.5.dp,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            } else {
+                                Icon(
+                                    Icons.AutoMirrored.Filled.Send,
+                                    contentDescription = stringResource(R.string.media_preview_send_cd),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = stringResource(R.string.media_preview_send_label),
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    ) { innerPadding ->
+        // Bounded Media Preview Stage (never collides with or pushes top/bottom bars)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .clipToBounds()
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            if (preview.type == MessageType.VIDEO) {
+                AndroidView(
+                    factory = { ctx ->
+                        VideoView(ctx).apply {
+                            setVideoURI(preview.uri)
+                            setOnPreparedListener { mp ->
+                                mp.isLooping = true
+                                start()
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                AsyncImage(
+                    model = preview.uri,
+                    contentDescription = stringResource(R.string.media_preview_cd),
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            rotationZ = rotationDegrees.toFloat()
+                        }
+                )
             }
         }
     }
@@ -405,7 +439,8 @@ private fun writeRotatedPreviewImage(
 fun FullScreenChatImageViewerDialog(
     item: ViewerMediaItem,
     onDismiss: () -> Unit,
-    onDownload: (() -> Unit)? = null
+    onDownload: (() -> Unit)? = null,
+    onDelete: (() -> Unit)? = null
 ) {
     BackHandler(onBack = onDismiss)
 
@@ -469,6 +504,20 @@ fun FullScreenChatImageViewerDialog(
                         modifier = Modifier.minimumInteractiveComponentSize()
                     ) {
                         Icon(Icons.Default.Download, contentDescription = "Download", tint = Color.White)
+                    }
+                }
+                if (onDelete != null) {
+                    IconButton(
+                        onClick = onDelete,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("viewer_delete_photo_button")
+                    ) {
+                        Icon(
+                            Icons.Default.Delete,
+                            contentDescription = stringResource(R.string.delete_photo_cd),
+                            tint = Color.White
+                        )
                     }
                 }
             }

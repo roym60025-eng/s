@@ -1,9 +1,11 @@
 package com.example.data.repository
 
+import com.example.domain.model.AuditActionType
 import com.example.domain.model.GroupChat
 import com.example.domain.model.GroupMessage
 import com.example.domain.model.MessageType
 import com.example.messaging.DeliveryStatusPolicy
+import com.example.messaging.ReplyQuoteHelper
 import com.example.security.InputValidator
 import com.example.security.OperationType
 import com.example.security.awaitQueuedWrite
@@ -31,6 +33,7 @@ import kotlinx.coroutines.tasks.await
 class GroupRepository(
     private val db: FirebaseFirestore,
     private val auth: FirebaseAuth = Firebase.auth,
+    private val auditLogRepository: AuditLogRepository? = null,
     private val isOnline: () -> Boolean = { true }
 ) {
     private fun requireUserId(): String =
@@ -183,11 +186,18 @@ class GroupRepository(
                 "mediaName" to mediaName?.take(255),
                 "mediaSizeBytes" to mediaSizeBytes,
                 "voiceDurationMs" to voiceDurationMs,
-                "replyToId" to replyTo?.id,
-                "replyToText" to replyTo?.text?.take(300),
-                "replyToSender" to replyTo?.senderName?.take(80),
+                "replyToId" to replyTo?.id?.take(128),
+                "replyToText" to replyTo?.let { ReplyQuoteHelper.fromGroupMessage(it) },
+                "replyToSender" to replyTo?.let {
+                    ReplyQuoteHelper.resolvePersistedReplySender(
+                        senderId = it.senderId,
+                        senderName = it.senderName,
+                        fallbackName = "Member"
+                    )
+                },
                 "reactions" to emptyMap<String, String>(),
                 "readBy" to emptyList<String>(),
+                "deletedFor" to emptyList<String>(),
                 "timestamp" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
@@ -241,6 +251,110 @@ class GroupRepository(
                 path = path,
                 isOnline = isOnline()
             )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteGroupMessageForEveryone(
+        groupId: String,
+        messageId: String,
+        deletedMessage: GroupMessage? = null,
+        groupName: String? = null
+    ): Result<Unit> {
+        val path = "groups/$groupId/messages/$messageId"
+        return try {
+            val uid = requireUserId()
+            val result = awaitQueuedWrite(
+                task = db.document(path).update(
+                    mapOf(
+                        "text" to "This message was deleted",
+                        "mediaUrl" to FieldValue.delete(),
+                        "mediaName" to FieldValue.delete(),
+                        "deletedAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ),
+                operationType = OperationType.UPDATE,
+                path = path,
+                isOnline = isOnline()
+            )
+            if (result.isSuccess) {
+                val isPhoto = deletedMessage?.messageType == MessageType.IMAGE
+                val baseSnippet = when {
+                    deletedMessage == null -> "Deleted group message"
+                    isPhoto && deletedMessage.text.isNotBlank() -> "Photo: ${deletedMessage.text.take(120)}"
+                    isPhoto -> "Photo${deletedMessage.mediaName?.let { ": $it" } ?: ""}"
+                    deletedMessage.messageType == MessageType.VOICE -> "Voice message"
+                    deletedMessage.text.isNotBlank() -> deletedMessage.text.take(180)
+                    else -> deletedMessage.mediaName ?: deletedMessage.messageType.name
+                }
+                val senderNote = if (deletedMessage != null && deletedMessage.senderId != uid && !deletedMessage.senderName.isNullOrBlank()) {
+                    " (by admin · from ${deletedMessage.senderName})"
+                } else ""
+                runCatching {
+                    auditLogRepository?.logDeletion(
+                        actionType = if (isPhoto) AuditActionType.DELETE_GROUP_PHOTO_EVERYONE else AuditActionType.DELETE_GROUP_MESSAGE_EVERYONE,
+                        targetType = if (isPhoto) "PHOTO" else "MESSAGE",
+                        targetId = messageId,
+                        targetName = groupName?.takeIf { it.isNotBlank() }?.let { "Group: $it" } ?: "Group Chat",
+                        previewText = (baseSnippet + senderNote).take(300)
+                    )
+                }
+            }
+            result
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteGroupMessageForMe(
+        groupId: String,
+        messageId: String,
+        deletedMessage: GroupMessage? = null,
+        groupName: String? = null
+    ): Result<Unit> {
+        val path = "groups/$groupId/messages/$messageId"
+        return try {
+            val uid = requireUserId()
+            val result = awaitQueuedWrite(
+                task = db.document(path).update(
+                    mapOf(
+                        "deletedFor" to FieldValue.arrayUnion(uid),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ),
+                operationType = OperationType.UPDATE,
+                path = path,
+                isOnline = isOnline()
+            )
+            if (result.isSuccess) {
+                val isPhoto = deletedMessage?.messageType == MessageType.IMAGE
+                val snippet = when {
+                    deletedMessage == null -> "Deleted for me"
+                    isPhoto && deletedMessage.text.isNotBlank() -> "Photo: ${deletedMessage.text.take(120)}"
+                    isPhoto -> "Photo${deletedMessage.mediaName?.let { ": $it" } ?: ""}"
+                    deletedMessage.messageType == MessageType.VOICE -> "Voice message"
+                    deletedMessage.text.isNotBlank() -> deletedMessage.text.take(180)
+                    else -> deletedMessage.mediaName ?: deletedMessage.messageType.name
+                }
+                runCatching {
+                    auditLogRepository?.logDeletion(
+                        actionType = if (isPhoto) AuditActionType.DELETE_GROUP_PHOTO_FOR_ME else AuditActionType.DELETE_GROUP_MESSAGE_FOR_ME,
+                        targetType = if (isPhoto) "PHOTO" else "MESSAGE",
+                        targetId = messageId,
+                        targetName = groupName?.takeIf { it.isNotBlank() }?.let { "Group: $it" } ?: "Group Chat",
+                        previewText = snippet
+                    )
+                }
+            }
+            result
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -367,11 +481,22 @@ class GroupRepository(
         }
     }
 
-    suspend fun deleteGroup(groupId: String): Result<Unit> {
+    suspend fun deleteGroup(groupId: String, groupName: String? = null): Result<Unit> {
         val path = "groups/$groupId"
         return try {
             requireUserId()
+            val resolvedName = groupName?.takeIf { it.isNotBlank() }
+                ?: runCatching { db.document(path).get().await().getString("name") }.getOrNull()
             db.document(path).delete().await()
+            runCatching {
+                auditLogRepository?.logDeletion(
+                    actionType = AuditActionType.DELETE_GROUP,
+                    targetType = "GROUP",
+                    targetId = groupId,
+                    targetName = resolvedName ?: "Group",
+                    previewText = "Deleted group \"${resolvedName ?: groupId}\""
+                )
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -412,7 +537,7 @@ class GroupRepository(
                         .await()
                     snap.toObjects(GroupMessage::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                         .asSequence()
-                        .filter { it.deletedAt == null }
+                        .filter { it.deletedAt == null && !it.isDeletedFor(uid) }
                         .filter { msg ->
                             msg.text.lowercase().contains(needle) ||
                                 (msg.mediaName?.lowercase()?.contains(needle) == true) ||

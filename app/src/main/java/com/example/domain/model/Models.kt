@@ -105,6 +105,8 @@ data class UserProfile(
     val about: String = "Hey there! I am on Manoj & Sonali.",
     val online: Boolean = false,
     val discoverable: Boolean = true,
+    val typing: Boolean = false,
+    val typingChatId: String? = null,
     @ServerTimestamp val lastSeen: Timestamp? = null,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
@@ -236,6 +238,7 @@ data class GroupMessage(
     val readBy: List<String> = emptyList(),
     val editedAt: Timestamp? = null,
     val deletedAt: Timestamp? = null,
+    val deletedFor: List<String> = emptyList(),
     @ServerTimestamp val timestamp: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
     @get:Exclude val pendingSync: Boolean = false
@@ -251,6 +254,8 @@ data class GroupMessage(
         }
     @get:Exclude
     val isDeleted: Boolean get() = deletedAt != null
+
+    fun isDeletedFor(uid: String): Boolean = uid.isNotBlank() && uid in deletedFor
 }
 
 @Keep
@@ -344,3 +349,70 @@ data class PhoneLookupEntry(
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
+
+enum class AuditCategory {
+    LOGIN, DELETE;
+    companion object {
+        fun fromRaw(raw: String?): AuditCategory =
+            entries.firstOrNull { it.name == raw } ?: LOGIN
+    }
+}
+
+enum class AuditActionType(val label: String) {
+    GOOGLE_SIGN_IN("Google Sign-In"),
+    GOOGLE_AUTO_SIGN_IN("Google Auto Sign-In"),
+    PHONE_SIGN_IN("Phone OTP Sign-In"),
+    SESSION_OPENED("App Session Opened"),
+    DELETE_CHAT_MESSAGE("Deleted Chat Message"),
+    DELETE_CHAT_PHOTO("Deleted Chat Photo"),
+    DELETE_GROUP_MESSAGE_EVERYONE("Deleted Group Message (Everyone)"),
+    DELETE_GROUP_PHOTO_EVERYONE("Deleted Group Photo (Everyone)"),
+    DELETE_GROUP_MESSAGE_FOR_ME("Deleted Group Message (For Me)"),
+    DELETE_GROUP_PHOTO_FOR_ME("Deleted Group Photo (For Me)"),
+    DELETE_GROUP("Deleted Group"),
+    DELETE_PROFILE_PHOTO("Removed Profile Photo"),
+    DELETE_CONTACT("Removed Contact"),
+    DELETE_ACCOUNT("Deleted Account");
+
+    companion object {
+        fun fromRaw(raw: String?): AuditActionType =
+            entries.firstOrNull { it.name == raw } ?: SESSION_OPENED
+    }
+}
+
+@Keep
+@IgnoreExtraProperties
+data class AdminMember(
+    @DocumentId val id: String = "",
+    val uid: String = "",
+    val displayName: String = "",
+    val email: String? = null,
+    val addedBy: String = "",
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class AuditLogEntry(
+    @DocumentId val id: String = "",
+    val actorUid: String = "",
+    val actorName: String = "",
+    val actorEmail: String? = null,
+    val actorPhone: String? = null,
+    val actorPhotoUrl: String? = null,
+    val category: String = AuditCategory.LOGIN.name,
+    val actionType: String = AuditActionType.SESSION_OPENED.name,
+    val targetType: String? = null,
+    val targetId: String? = null,
+    val targetName: String? = null,
+    val previewText: String? = null,
+    val deviceInfo: String? = null,
+    @ServerTimestamp val timestamp: Timestamp? = null
+) {
+    @get:Exclude
+    val categoryEnum: AuditCategory get() = AuditCategory.fromRaw(category)
+
+    @get:Exclude
+    val actionTypeEnum: AuditActionType get() = AuditActionType.fromRaw(actionType)
+}

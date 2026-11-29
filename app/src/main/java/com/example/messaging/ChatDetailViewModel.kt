@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
@@ -103,14 +104,22 @@ class ChatDetailViewModel(
 
     private val typingController = TypingIndicatorController(
         scope = viewModelScope,
-        onSetTyping = { isTyping -> chatRepository.setTyping(chatId, isTyping) }
+        onSetTyping = { isTyping ->
+            val userRes = authRepository.setTypingStatus(isTyping = isTyping, chatId = chatId)
+            val roomRes = chatRepository.setTyping(chatId, isTyping)
+            if (userRes.isFailure && roomRes.isFailure) userRes else Result.success(Unit)
+        }
     )
 
     val isPeerTyping: StateFlow<Boolean> = typingController.observePeerTyping(
-        chatRoom.map { room ->
+        combine(peerUser, chatRoom) { peer, room ->
+            val fromUserDoc = peer?.typing == true && (peer.typingChatId == null || peer.typingChatId == chatId)
+            val fromRoom = room?.typingUserIds?.any { it != currentUserId } == true
+            val peerUpdatedMs = peer?.updatedAt?.toDate()?.time ?: 0L
+            val roomUpdatedMs = room?.updatedAt?.toDate()?.time ?: 0L
             PeerTypingSignal(
-                isPresent = room?.typingUserIds?.any { it != currentUserId } == true,
-                updatedAtMs = room?.updatedAt?.toDate()?.time ?: 0L
+                isPresent = fromUserDoc || fromRoom,
+                updatedAtMs = maxOf(peerUpdatedMs, roomUpdatedMs)
             )
         }
     ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), false)
@@ -190,9 +199,12 @@ class ChatDetailViewModel(
         val reply = _replyingTo.value
         _composerText.value = ""
         _replyingTo.value = null
-        typingController.onMessageSent()
+        val wasTyping = typingController.onMessageSent()
 
         viewModelScope.launch {
+            if (wasTyping) {
+                authRepository.setTypingStatus(isTyping = false, chatId = null)
+            }
             val room = chatRoom.value ?: withTimeoutOrNull(4_000L) {
                 chatRepository.observeChatRoom(chatId).filterNotNull().first()
             }
@@ -204,19 +216,25 @@ class ChatDetailViewModel(
             val senderName = currentUser.value?.displayName?.takeIf { it.isNotBlank() }
                 ?: authRepository.currentUser()?.displayName?.takeIf { it.isNotBlank() }
                 ?: "Me"
+            val replyFallback = reply?.let { resolveReplySenderFallback(it, senderName) }
             chatRepository.sendMessage(
                 chatId = chatId,
                 participantIds = room.participantIds,
                 senderName = senderName,
                 type = MessageType.TEXT,
                 text = text,
-                replyTo = reply
+                replyTo = reply,
+                replySenderFallback = replyFallback
             ).onFailure {
                 typingController.clearTyping(forceRemoteClear = true)
                 _actionError.value = it.localizedMessage ?: "Message failed to send."
             }
         }
     }
+
+    private fun resolveReplySenderFallback(reply: ChatMessage, myDisplayName: String): String =
+        if (reply.senderId == currentUserId) myDisplayName
+        else peerUser.value?.displayName?.takeIf { it.isNotBlank() } ?: "Contact"
 
     fun sendMediaUri(uri: Uri, type: MessageType, caption: String = "") {
         val reply = _replyingTo.value
@@ -244,6 +262,7 @@ class ChatDetailViewModel(
                     is MediaUploadProgress.Completed -> {
                         _uploadProgress.value = null
                         _uploadingPreviewUri.value = null
+                        val replyFallback = reply?.let { resolveReplySenderFallback(it, senderName) }
                         chatRepository.sendMessage(
                             chatId = chatId,
                             participantIds = room.participantIds,
@@ -253,7 +272,8 @@ class ChatDetailViewModel(
                             mediaUrl = progress.downloadUrl,
                             mediaName = progress.fileName,
                             mediaSizeBytes = progress.sizeBytes,
-                            replyTo = reply
+                            replyTo = reply,
+                            replySenderFallback = replyFallback
                         ).onFailure {
                             _actionError.value = it.localizedMessage ?: "Failed to send media message."
                         }
@@ -321,6 +341,7 @@ class ChatDetailViewModel(
                     is MediaUploadProgress.Uploading -> _uploadProgress.value = progress.fraction
                     is MediaUploadProgress.Completed -> {
                         _uploadProgress.value = null
+                        val replyFallback = reply?.let { resolveReplySenderFallback(it, senderName) }
                         chatRepository.sendMessage(
                             chatId = chatId,
                             participantIds = room.participantIds,
@@ -331,7 +352,8 @@ class ChatDetailViewModel(
                             mediaName = progress.fileName,
                             mediaSizeBytes = progress.sizeBytes,
                             voiceDurationMs = durationMs,
-                            replyTo = reply
+                            replyTo = reply,
+                            replySenderFallback = replyFallback
                         ).onFailure {
                             _actionError.value = it.localizedMessage ?: "Failed to send voice message."
                         }
@@ -374,7 +396,12 @@ class ChatDetailViewModel(
 
     fun deleteMessage(message: ChatMessage) {
         viewModelScope.launch {
-            chatRepository.deleteMessageForEveryone(chatId, message.id).onFailure {
+            chatRepository.deleteMessageForEveryone(
+                chatId = chatId,
+                messageId = message.id,
+                deletedMessage = message,
+                peerName = peerUser.value?.displayName
+            ).onFailure {
                 _actionError.value = it.localizedMessage
             }
         }

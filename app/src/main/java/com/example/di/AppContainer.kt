@@ -7,6 +7,7 @@ import com.example.calls.GroupCallWebRtcController
 import com.example.calls.WebRtcCallManager
 import com.example.data.local.PreferencesDataStore
 import com.example.data.remote.StorageMediaRepository
+import com.example.data.repository.AuditLogRepository
 import com.example.data.repository.AuthAndUserRepository
 import com.example.data.repository.CallRepository
 import com.example.data.repository.ChatRepository
@@ -55,14 +56,17 @@ class AppContainer(appContext: Context) {
         VoiceRecorderPlayer(context)
     }
 
+    val auditLogRepository: AuditLogRepository by lazy {
+        AuditLogRepository(firestore, auth) { connectivityObserver.isOnline.value }
+    }
     val authAndUserRepository: AuthAndUserRepository by lazy {
-        AuthAndUserRepository(firestore, auth)
+        AuthAndUserRepository(firestore, auth, auditLogRepository) { connectivityObserver.isOnline.value }
     }
     val chatRepository: ChatRepository by lazy {
-        ChatRepository(firestore, auth) { connectivityObserver.isOnline.value }
+        ChatRepository(firestore, auth, auditLogRepository) { connectivityObserver.isOnline.value }
     }
     val groupRepository: GroupRepository by lazy {
-        GroupRepository(firestore, auth) { connectivityObserver.isOnline.value }
+        GroupRepository(firestore, auth, auditLogRepository) { connectivityObserver.isOnline.value }
     }
     val callRepository: CallRepository by lazy {
         CallRepository(firestore, auth)

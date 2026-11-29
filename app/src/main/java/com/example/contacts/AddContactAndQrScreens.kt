@@ -107,11 +107,16 @@ import com.example.domain.model.SavedContact
 import com.example.domain.model.UserProfile
 import com.example.presentation.components.ErrorBannerCard
 import com.example.presentation.components.UserAvatar
+import com.example.profile.PeerFullScreenPhotoDialog
+import com.example.profile.PeerProfileInfoDialog
+import com.example.profile.PeerProfileTarget
+import com.example.profile.PeerQuickProfileDialog
 import com.example.security.InputValidator
 import androidx.compose.material3.TopAppBarDefaults
 import com.example.ui.theme.AppThemeTokens
 import com.example.ui.theme.OnlineEmerald
 import com.example.ui.theme.SoftBlueTertiary
+import com.example.utils.DateTimeUtils
 import java.util.concurrent.Executors
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -126,6 +131,9 @@ fun AddContactScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val savedContacts by viewModel.savedContacts.collectAsStateWithLifecycle()
+    var quickProfileTarget by remember { mutableStateOf<PeerProfileTarget?>(null) }
+    var fullPhotoTarget by remember { mutableStateOf<PeerProfileTarget?>(null) }
+    var infoProfileTarget by remember { mutableStateOf<PeerProfileTarget?>(null) }
 
     LaunchedEffect(initialTab) {
         viewModel.setInitialTab(initialTab)
@@ -212,7 +220,8 @@ fun AddContactScreen(
                         },
                         onDeleteSaved = { contact ->
                             viewModel.removeSavedContact(contact.contactUid)
-                        }
+                        },
+                        onInspectProfile = { quickProfileTarget = it }
                     )
 
                     AddContactTab.QR_SCAN -> QrScannerTabContent(
@@ -222,11 +231,71 @@ fun AddContactScreen(
                         onSaveOnly = { viewModel.saveFoundContact(openChatAfterSave = false, onChatReady = onOpenChat) },
                         onSaveAndChat = { viewModel.saveFoundContact(openChatAfterSave = true, onChatReady = onOpenChat) },
                         onDismissFound = viewModel::dismissFoundContact,
-                        onOpenMyQr = onOpenMyQr
+                        onOpenMyQr = onOpenMyQr,
+                        onInspectProfile = { quickProfileTarget = it }
                     )
                 }
             }
         }
+    }
+
+    quickProfileTarget?.let { target ->
+        PeerQuickProfileDialog(
+            target = target,
+            onDismiss = { quickProfileTarget = null },
+            onViewFullPhoto = {
+                quickProfileTarget = null
+                fullPhotoTarget = target
+            },
+            onOpenChat = if (target.uid.isNotBlank()) {
+                {
+                    quickProfileTarget = null
+                    viewModel.openChatWithSavedContact(target.uid, onOpenChat)
+                }
+            } else null,
+            onVoiceCall = target.userProfile?.let { user ->
+                {
+                    quickProfileTarget = null
+                    onStartVoiceCall(user)
+                }
+            },
+            onOpenInfo = {
+                quickProfileTarget = null
+                infoProfileTarget = target
+            }
+        )
+    }
+
+    infoProfileTarget?.let { target ->
+        PeerProfileInfoDialog(
+            target = target,
+            onDismiss = { infoProfileTarget = null },
+            onMessage = if (target.uid.isNotBlank()) {
+                {
+                    infoProfileTarget = null
+                    viewModel.openChatWithSavedContact(target.uid, onOpenChat)
+                }
+            } else null,
+            onVoiceCall = target.userProfile?.let { user ->
+                {
+                    infoProfileTarget = null
+                    onStartVoiceCall(user)
+                }
+            }
+        )
+    }
+
+    fullPhotoTarget?.let { target ->
+        PeerFullScreenPhotoDialog(
+            displayName = target.displayName,
+            photoUrl = target.photoUrl,
+            subtitle = when {
+                target.online -> "online"
+                target.lastSeen != null -> "last seen ${DateTimeUtils.formatLastSeen(target.lastSeen)}"
+                else -> target.phoneNumber
+            },
+            onDismiss = { fullPhotoTarget = null }
+        )
     }
 }
 
@@ -242,7 +311,8 @@ private fun AddByPhoneTabContent(
     onDismissFound: () -> Unit,
     onVoiceCall: (UserProfile) -> Unit,
     onOpenSavedChat: (SavedContact) -> Unit,
-    onDeleteSaved: (SavedContact) -> Unit
+    onDeleteSaved: (SavedContact) -> Unit,
+    onInspectProfile: (PeerProfileTarget) -> Unit
 ) {
     var showCountryPicker by remember { mutableStateOf(false) }
     val focusManager = LocalFocusManager.current
@@ -381,7 +451,8 @@ private fun AddByPhoneTabContent(
                     onSaveOnly = onSaveOnly,
                     onSaveAndChat = onSaveAndChat,
                     onVoiceCall = { onVoiceCall(user) },
-                    onDismiss = onDismissFound
+                    onDismiss = onDismissFound,
+                    onInspectProfile = onInspectProfile
                 )
             }
         }
@@ -406,11 +477,20 @@ private fun AddByPhoneTabContent(
                         modifier = Modifier.padding(12.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        UserAvatar(
-                            name = contact.displayName,
-                            photoUrl = contact.photoUrl,
-                            size = 48.dp
-                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .clickable {
+                                    onInspectProfile(PeerProfileTarget.fromSavedContact(contact))
+                                }
+                                .testTag("saved_contact_avatar_${contact.contactUid}")
+                        ) {
+                            UserAvatar(
+                                name = contact.displayName,
+                                photoUrl = contact.photoUrl,
+                                size = 48.dp
+                            )
+                        }
                         Spacer(modifier = Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
@@ -458,7 +538,8 @@ private fun FoundContactCard(
     onSaveOnly: () -> Unit,
     onSaveAndChat: () -> Unit,
     onVoiceCall: (() -> Unit)? = null,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onInspectProfile: ((PeerProfileTarget) -> Unit)? = null
 ) {
     Surface(
         shape = RoundedCornerShape(22.dp),
@@ -470,12 +551,29 @@ private fun FoundContactCard(
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                UserAvatar(
-                    name = user.displayName,
-                    photoUrl = user.photoUrl,
-                    size = 56.dp,
-                    isOnline = user.online
-                )
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .then(
+                            if (onInspectProfile != null) {
+                                Modifier.clickable {
+                                    onInspectProfile(
+                                        PeerProfileTarget.fromUserProfile(user).copy(
+                                            phoneNumber = phoneDisplay
+                                        )
+                                    )
+                                }
+                            } else Modifier
+                        )
+                        .testTag("found_contact_avatar_${user.uid}")
+                ) {
+                    UserAvatar(
+                        name = user.displayName,
+                        photoUrl = user.photoUrl,
+                        size = 56.dp,
+                        isOnline = user.online
+                    )
+                }
                 Spacer(modifier = Modifier.width(14.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(user.displayName, style = MaterialTheme.typography.titleMedium)
@@ -547,7 +645,8 @@ private fun QrScannerTabContent(
     onSaveOnly: () -> Unit,
     onSaveAndChat: () -> Unit,
     onDismissFound: () -> Unit,
-    onOpenMyQr: () -> Unit
+    onOpenMyQr: () -> Unit,
+    onInspectProfile: (PeerProfileTarget) -> Unit
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -777,7 +876,8 @@ private fun QrScannerTabContent(
                                 isSaving = state.isSaving,
                                 onSaveOnly = onSaveOnly,
                                 onSaveAndChat = onSaveAndChat,
-                                onDismiss = onDismissFound
+                                onDismiss = onDismissFound,
+                                onInspectProfile = onInspectProfile
                             )
                         }
                     }
@@ -877,7 +977,8 @@ private fun QrScannerTabContent(
                             isSaving = state.isSaving,
                             onSaveOnly = onSaveOnly,
                             onSaveAndChat = onSaveAndChat,
-                            onDismiss = onDismissFound
+                            onDismiss = onDismissFound,
+                            onInspectProfile = onInspectProfile
                         )
                     }
                 }

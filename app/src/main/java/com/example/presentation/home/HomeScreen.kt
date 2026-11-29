@@ -33,6 +33,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.automirrored.outlined.Chat
+import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
@@ -117,6 +118,10 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.withStyle
 import com.example.domain.model.ChatMessage
 import com.example.domain.model.GroupMessage
+import com.example.profile.PeerFullScreenPhotoDialog
+import com.example.profile.PeerProfileInfoDialog
+import com.example.profile.PeerProfileTarget
+import com.example.profile.PeerQuickProfileDialog
 import com.example.ui.theme.AppThemeTokens
 import com.example.utils.DateTimeUtils
 
@@ -152,6 +157,7 @@ fun HomeScreen(
     onOpenMyQr: () -> Unit,
     onOpenProfile: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenAdminPanel: () -> Unit = {},
     onStartVoiceCall: (UserProfile) -> Unit,
     onStartVideoCall: (UserProfile) -> Unit,
     callsTabContent: @Composable (UiState<List<com.example.domain.model.CallSession>>, Map<String, UserProfile>) -> Unit
@@ -173,6 +179,9 @@ fun HomeScreen(
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showShareApkDialog by remember { mutableStateOf(false) }
     var chatFilter by remember { mutableStateOf(ChatListFilter.ALL) }
+    var quickProfileTarget by remember { mutableStateOf<PeerProfileTarget?>(null) }
+    var fullPhotoTarget by remember { mutableStateOf<PeerProfileTarget?>(null) }
+    var infoProfileTarget by remember { mutableStateOf<PeerProfileTarget?>(null) }
 
     val palette = AppThemeTokens.current
     val headerColor = palette.headerColor
@@ -333,6 +342,15 @@ fun HomeScreen(
                                                 showOverflowMenu = false
                                                 onOpenSettings()
                                             }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text(stringResource(R.string.admin_panel_title)) },
+                                            leadingIcon = { Icon(Icons.Default.AdminPanelSettings, null) },
+                                            onClick = {
+                                                showOverflowMenu = false
+                                                onOpenAdminPanel()
+                                            },
+                                            modifier = Modifier.testTag("menu_admin_panel")
                                         )
                                     }
                                 }
@@ -503,7 +521,8 @@ fun HomeScreen(
                                 onNewChat = { showNewChatSheet = true },
                                 onShareApk = { showShareApkDialog = true },
                                 onTogglePin = viewModel::togglePin,
-                                onToggleMute = viewModel::toggleMute
+                                onToggleMute = viewModel::toggleMute,
+                                onInspectProfile = { quickProfileTarget = it }
                             )
 
                             HomeTab.CALLS -> callsTabContent(callsState, usersMap)
@@ -566,12 +585,117 @@ fun HomeScreen(
                 showNewChatSheet = false
                 viewModel.onPhoneLookupQueryChanged(searchQuery)
                 onStartVideoCall(user)
-            }
+            },
+            onInspectProfile = { quickProfileTarget = it }
         )
     }
 
     if (showShareApkDialog) {
         ShareAppApkDialog(onDismiss = { showShareApkDialog = false })
+    }
+
+    quickProfileTarget?.let { target ->
+        PeerQuickProfileDialog(
+            target = target,
+            onDismiss = { quickProfileTarget = null },
+            onViewFullPhoto = {
+                quickProfileTarget = null
+                fullPhotoTarget = target
+            },
+            onOpenChat = if (target.uid.isNotBlank()) {
+                {
+                    quickProfileTarget = null
+                    showNewChatSheet = false
+                    if (target.isGroup) {
+                        onOpenGroup(target.uid)
+                    } else {
+                        viewModel.startDirectChat(target.uid, onOpenChat)
+                    }
+                }
+            } else null,
+            onVoiceCall = if (!target.isGroup) {
+                target.userProfile?.let { user ->
+                    {
+                        quickProfileTarget = null
+                        showNewChatSheet = false
+                        onStartVoiceCall(user)
+                    }
+                }
+            } else null,
+            onVideoCall = if (!target.isGroup) {
+                target.userProfile?.let { user ->
+                    {
+                        quickProfileTarget = null
+                        showNewChatSheet = false
+                        onStartVideoCall(user)
+                    }
+                }
+            } else null,
+            onOpenInfo = {
+                quickProfileTarget = null
+                infoProfileTarget = target
+            }
+        )
+    }
+
+    infoProfileTarget?.let { target ->
+        val matchingRoom = if (!target.isGroup && chatsState is UiState.Success) {
+            (chatsState as UiState.Success<List<ChatRoom>>).data.firstOrNull {
+                it.peerId(viewModel.currentUserId) == target.uid
+            }
+        } else null
+        val isMuted = matchingRoom != null && viewModel.currentUserId in matchingRoom.mutedBy
+        PeerProfileInfoDialog(
+            target = target,
+            isMuted = isMuted,
+            onToggleMute = matchingRoom?.let { room ->
+                { viewModel.toggleMute(room.id, isMuted) }
+            },
+            onDismiss = { infoProfileTarget = null },
+            onMessage = if (target.uid.isNotBlank()) {
+                {
+                    infoProfileTarget = null
+                    showNewChatSheet = false
+                    if (target.isGroup) {
+                        onOpenGroup(target.uid)
+                    } else {
+                        viewModel.startDirectChat(target.uid, onOpenChat)
+                    }
+                }
+            } else null,
+            onVoiceCall = if (!target.isGroup) {
+                target.userProfile?.let { user ->
+                    {
+                        infoProfileTarget = null
+                        showNewChatSheet = false
+                        onStartVoiceCall(user)
+                    }
+                }
+            } else null,
+            onVideoCall = if (!target.isGroup) {
+                target.userProfile?.let { user ->
+                    {
+                        infoProfileTarget = null
+                        showNewChatSheet = false
+                        onStartVideoCall(user)
+                    }
+                }
+            } else null
+        )
+    }
+
+    fullPhotoTarget?.let { target ->
+        PeerFullScreenPhotoDialog(
+            displayName = target.displayName,
+            photoUrl = target.photoUrl,
+            subtitle = when {
+                target.isGroup -> "${target.groupMemberCount} members"
+                target.online -> "online"
+                target.lastSeen != null -> "last seen ${DateTimeUtils.formatLastSeen(target.lastSeen)}"
+                else -> null
+            },
+            onDismiss = { fullPhotoTarget = null }
+        )
     }
 }
 
@@ -599,7 +723,8 @@ private fun ChatsHomeContent(
     onNewChat: () -> Unit,
     onShareApk: () -> Unit,
     onTogglePin: (String, Boolean) -> Unit,
-    onToggleMute: (String, Boolean) -> Unit
+    onToggleMute: (String, Boolean) -> Unit,
+    onInspectProfile: (PeerProfileTarget) -> Unit
 ) {
     val savedContactsMap = remember(savedContacts) { savedContacts.associateBy { it.contactUid } }
     val focusManager = LocalFocusManager.current
@@ -768,6 +893,7 @@ private fun ChatsHomeContent(
                                 blockedIds = blockedIds,
                                 onOpenFoundChat = onOpenFoundUserChat,
                                 onTryFullPhoneSearch = onOpenAddByNumber,
+                                onInspectProfile = onInspectProfile,
                                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
                             )
                         }
@@ -819,19 +945,28 @@ private fun ChatsHomeContent(
                                     val room = item.room
                                     val peerId = room.peerId(currentUserId)
                                     val peer = usersMap[peerId]
+                                    val saved = savedContactsMap[peerId]
                                     val isPinned = currentUserId in room.pinnedBy
                                     val isMuted = currentUserId in room.mutedBy
                                     ChatRoomRow(
                                         currentUserId = currentUserId,
                                         room = room,
                                         peer = peer,
-                                        savedContact = savedContactsMap[peerId],
+                                        savedContact = saved,
                                         lastMessageStatus = lastMessageStatuses[room.id],
                                         searchQuery = searchQuery,
                                         matchedMessage = messageSearchMatches.chatMatches[room.id],
                                         isPinned = isPinned,
                                         isMuted = isMuted,
                                         onClick = { onOpenChat(room.id) },
+                                        onAvatarClick = {
+                                            val target = when {
+                                                peer != null -> PeerProfileTarget.fromUserProfile(peer, saved)
+                                                saved != null -> PeerProfileTarget.fromSavedContact(saved)
+                                                else -> PeerProfileTarget(uid = peerId, displayName = "Contact")
+                                            }
+                                            onInspectProfile(target)
+                                        },
                                         onTogglePin = { onTogglePin(room.id, isPinned) },
                                         onToggleMute = { onToggleMute(room.id, isMuted) }
                                     )
@@ -842,7 +977,10 @@ private fun ChatsHomeContent(
                                         group = item.group,
                                         searchQuery = searchQuery,
                                         matchedMessage = messageSearchMatches.groupMatches[item.group.id],
-                                        onClick = { onOpenGroup(item.group.id) }
+                                        onClick = { onOpenGroup(item.group.id) },
+                                        onAvatarClick = {
+                                            onInspectProfile(PeerProfileTarget.fromGroupChat(item.group))
+                                        }
                                     )
                                 }
                             }
@@ -863,7 +1001,8 @@ private fun GroupFeedRow(
     group: GroupChat,
     searchQuery: String = "",
     matchedMessage: GroupMessage? = null,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onAvatarClick: () -> Unit
 ) {
     val palette = AppThemeTokens.current
     val trimmedQuery = searchQuery.trim()
@@ -899,7 +1038,9 @@ private fun GroupFeedRow(
                 contentDescription = "${group.name} avatar",
                 modifier = Modifier
                     .size(54.dp)
-                    .clip(CircleShape),
+                    .clip(CircleShape)
+                    .clickable(onClick = onAvatarClick)
+                    .testTag("group_list_avatar_${group.id}"),
                 contentScale = androidx.compose.ui.layout.ContentScale.Crop
             )
         } else {
@@ -907,7 +1048,9 @@ private fun GroupFeedRow(
                 modifier = Modifier
                     .size(54.dp)
                     .clip(CircleShape)
-                    .background(palette.accentColor),
+                    .background(palette.accentColor)
+                    .clickable(onClick = onAvatarClick)
+                    .testTag("group_list_avatar_${group.id}"),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
@@ -970,13 +1113,15 @@ private fun ChatRoomRow(
     isPinned: Boolean,
     isMuted: Boolean,
     onClick: () -> Unit,
+    onAvatarClick: () -> Unit,
     onTogglePin: () -> Unit,
     onToggleMute: () -> Unit
 ) {
     var showMenu by remember { mutableStateOf(false) }
     val palette = AppThemeTokens.current
     val unread = room.unreadFor(currentUserId)
-    val isPeerTyping = room.typingUserIds.any { it != currentUserId }
+    val isPeerTyping = room.typingUserIds.any { it != currentUserId } ||
+        (peer?.typing == true && (peer.typingChatId == null || peer.typingChatId == room.id))
     val displayName = peer?.displayName?.takeIf { it.isNotBlank() }
         ?: savedContact?.displayName?.takeIf { it.isNotBlank() }
         ?: "Manoj & Sonali Member"
@@ -1001,12 +1146,19 @@ private fun ChatRoomRow(
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            UserAvatar(
-                name = displayName,
-                photoUrl = peer?.photoUrl ?: savedContact?.photoUrl,
-                size = 54.dp,
-                isOnline = peer?.online == true
-            )
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable(onClick = onAvatarClick)
+                    .testTag("chat_list_avatar_${room.peerId(currentUserId)}")
+            ) {
+                UserAvatar(
+                    name = displayName,
+                    photoUrl = peer?.photoUrl ?: savedContact?.photoUrl,
+                    size = 54.dp,
+                    isOnline = peer?.online == true
+                )
+            }
             Spacer(modifier = Modifier.width(14.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1154,6 +1306,7 @@ private fun PhoneLookupResultCard(
     onOpenFoundChat: (UserProfile, String) -> Unit,
     onTryFullPhoneSearch: () -> Unit,
     onVoiceCall: ((UserProfile) -> Unit)? = null,
+    onInspectProfile: ((PeerProfileTarget) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val palette = AppThemeTokens.current
@@ -1197,12 +1350,28 @@ private fun PhoneLookupResultCard(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    UserAvatar(
-                        name = state.user.displayName,
-                        photoUrl = state.user.photoUrl,
-                        size = 46.dp,
-                        isOnline = state.user.online
-                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .then(
+                                if (onInspectProfile != null) {
+                                    Modifier.clickable {
+                                        onInspectProfile(
+                                            PeerProfileTarget.fromUserProfile(state.user).copy(
+                                                phoneNumber = state.formattedPhone
+                                            )
+                                        )
+                                    }
+                                } else Modifier
+                            )
+                    ) {
+                        UserAvatar(
+                            name = state.user.displayName,
+                            photoUrl = state.user.photoUrl,
+                            size = 46.dp,
+                            isOnline = state.user.online
+                        )
+                    }
                     Spacer(modifier = Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
@@ -1303,7 +1472,8 @@ private fun NewChatUserDiscoverySheet(
     onSelectUid: (String) -> Unit,
     onSelectPhoneFoundUser: (UserProfile, String) -> Unit,
     onVoiceCall: (UserProfile) -> Unit,
-    onVideoCall: (UserProfile) -> Unit
+    onVideoCall: (UserProfile) -> Unit,
+    onInspectProfile: (PeerProfileTarget) -> Unit
 ) {
     var filter by remember { mutableStateOf("") }
     val qDigits = remember(filter) { filter.filter { it.isDigit() }.trimStart('0') }
@@ -1429,6 +1599,7 @@ private fun NewChatUserDiscoverySheet(
                     onOpenFoundChat = onSelectPhoneFoundUser,
                     onTryFullPhoneSearch = onAddByNumber,
                     onVoiceCall = onVoiceCall,
+                    onInspectProfile = onInspectProfile,
                     modifier = Modifier.padding(bottom = 8.dp)
                 )
             }
@@ -1459,6 +1630,9 @@ private fun NewChatUserDiscoverySheet(
                                 photoUrl = contact.photoUrl,
                                 about = contact.about
                             )
+                            val inspectTarget = liveUser?.let {
+                                PeerProfileTarget.fromUserProfile(it, contact)
+                            } ?: PeerProfileTarget.fromSavedContact(contact)
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1466,12 +1640,19 @@ private fun NewChatUserDiscoverySheet(
                                     .padding(vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                UserAvatar(
-                                    name = liveUser?.displayName ?: contact.displayName,
-                                    photoUrl = liveUser?.photoUrl ?: contact.photoUrl,
-                                    size = 48.dp,
-                                    isOnline = liveUser?.online == true
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .clickable { onInspectProfile(inspectTarget) }
+                                        .testTag("discovery_saved_avatar_${contact.contactUid}")
+                                ) {
+                                    UserAvatar(
+                                        name = liveUser?.displayName ?: contact.displayName,
+                                        photoUrl = liveUser?.photoUrl ?: contact.photoUrl,
+                                        size = 48.dp,
+                                        isOnline = liveUser?.online == true
+                                    )
+                                }
                                 Spacer(modifier = Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
@@ -1510,12 +1691,19 @@ private fun NewChatUserDiscoverySheet(
                                     .padding(vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                UserAvatar(
-                                    name = user.displayName,
-                                    photoUrl = user.photoUrl,
-                                    size = 48.dp,
-                                    isOnline = user.online
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .clickable { onInspectProfile(PeerProfileTarget.fromUserProfile(user)) }
+                                        .testTag("discovery_user_avatar_${user.uid}")
+                                ) {
+                                    UserAvatar(
+                                        name = user.displayName,
+                                        photoUrl = user.photoUrl,
+                                        size = 48.dp,
+                                        isOnline = user.online
+                                    )
+                                }
                                 Spacer(modifier = Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(user.displayName, style = MaterialTheme.typography.titleMedium)

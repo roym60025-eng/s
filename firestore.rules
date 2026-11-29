@@ -28,6 +28,17 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    function isSuperAdmin() {
+      return isSignedIn() &&
+             request.auth.token.email == 'roym60025@gmail.com' &&
+             request.auth.token.email_verified == true;
+    }
+
+    function isAppAdmin() {
+      return isSuperAdmin() ||
+             (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
     function isValidStringOpt(data, key, maxLen) {
       return !(key in data) || data[key] == null || (data[key] is string && data[key].size() <= maxLen);
     }
@@ -50,18 +61,20 @@ service cloud.firestore {
              data.updatedAt is timestamp && data.updatedAt <= request.time &&
              isValidStringOpt(data, 'photoUrl', 120000) &&
              isValidStringOpt(data, 'about', 160) &&
+             isValidBoolOpt(data, 'typing') &&
+             isValidStringOpt(data, 'typingChatId', 128) &&
              (!('lastSeen' in data) || data.lastSeen == null || (data.lastSeen is timestamp && data.lastSeen <= request.time));
     }
 
     match /users/{userId} {
       allow get: if isSignedIn();
-      allow list: if isSignedIn() && (existing().uid == request.auth.uid || existing().discoverable == true);
+      allow list: if isSignedIn() && (isAppAdmin() || existing().uid == request.auth.uid || existing().discoverable == true);
 
       allow create: if isOwner(userId) &&
                        isValidId(userId) &&
                        incoming().uid == userId &&
                        incoming().keys().hasAll(['uid', 'displayName', 'online', 'discoverable', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['uid', 'displayName', 'photoUrl', 'about', 'online', 'discoverable', 'lastSeen', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['uid', 'displayName', 'photoUrl', 'about', 'online', 'discoverable', 'typing', 'typingChatId', 'lastSeen', 'createdAt', 'updatedAt']) &&
                        isValidUserProfile(incoming());
 
       allow update: if isOwner(userId) &&
@@ -69,7 +82,7 @@ service cloud.firestore {
                        isValidUserProfile(incoming()) &&
                        incoming().uid == existing().uid &&
                        incoming().createdAt == existing().createdAt &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'about', 'online', 'discoverable', 'lastSeen', 'updatedAt']);
+                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'about', 'online', 'discoverable', 'typing', 'typingChatId', 'lastSeen', 'updatedAt']);
 
       allow delete: if isOwner(userId);
 
@@ -354,7 +367,8 @@ service cloud.firestore {
                (!('reactions' in data) || (data.reactions is map && data.reactions.size() <= 50)) &&
                (!('readBy' in data) || isValidBoundedList(data.readBy, 100)) &&
                (!('editedAt' in data) || data.editedAt == null || (data.editedAt is timestamp && data.editedAt <= request.time)) &&
-               (!('deletedAt' in data) || data.deletedAt == null || (data.deletedAt is timestamp && data.deletedAt <= request.time));
+               (!('deletedAt' in data) || data.deletedAt == null || (data.deletedAt is timestamp && data.deletedAt <= request.time)) &&
+               (!('deletedFor' in data) || isValidBoundedList(data.deletedFor, 100));
       }
 
       match /messages/{messageId} {
@@ -370,7 +384,7 @@ service cloud.firestore {
                            'groupId', 'senderId', 'senderName', 'memberIds', 'type', 'text',
                            'mediaUrl', 'mediaName', 'mediaSizeBytes', 'voiceDurationMs',
                            'replyToId', 'replyToText', 'replyToSender', 'reactions', 'readBy',
-                           'editedAt', 'deletedAt', 'timestamp', 'updatedAt'
+                           'editedAt', 'deletedAt', 'deletedFor', 'timestamp', 'updatedAt'
                          ]) &&
                          isValidGroupMessage(incoming());
 
@@ -383,8 +397,21 @@ service cloud.firestore {
                          incoming().groupId == existing().groupId &&
                          incoming().timestamp == existing().timestamp &&
                          (
-                           (existing().senderId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['text', 'editedAt', 'deletedAt', 'updatedAt'])) ||
-                           incoming().diff(existing()).affectedKeys().hasOnly(['reactions', 'readBy', 'updatedAt'])
+                           (existing().senderId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['text', 'mediaUrl', 'mediaName', 'editedAt', 'deletedAt', 'updatedAt'])) ||
+                           (
+                             request.auth.uid in get(/databases/$(database)/documents/groups/$(groupId)).data.adminIds &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['text', 'mediaUrl', 'mediaName', 'deletedAt', 'updatedAt']) &&
+                             incoming().deletedAt is timestamp && incoming().deletedAt <= request.time
+                           ) ||
+                           incoming().diff(existing()).affectedKeys().hasOnly(['reactions', 'readBy', 'updatedAt']) ||
+                           (
+                             incoming().diff(existing()).affectedKeys().hasOnly(['deletedFor', 'updatedAt']) &&
+                             incoming().deletedFor.hasAll([request.auth.uid]) &&
+                             (
+                               (!('deletedFor' in existing()) && incoming().deletedFor.size() == 1) ||
+                               (('deletedFor' in existing()) && incoming().deletedFor.hasAll(existing().deletedFor) && incoming().deletedFor.size() <= existing().deletedFor.size() + 1)
+                             )
+                           )
                          );
 
         allow delete: if isSignedIn() && existing().senderId == request.auth.uid;
@@ -584,6 +611,87 @@ service cloud.firestore {
                        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'updatedAt']);
 
       allow delete: if isSignedIn() && existing().uid == request.auth.uid;
+    }
+
+    // --- 7. ADMINS (App-level admin roster managed by Super Admin) ---
+    function isValidAdminMember(data, adminUid) {
+      return data.uid is string && data.uid == adminUid &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+             data.addedBy is string && data.addedBy.size() >= 1 && data.addedBy.size() <= 128 &&
+             isValidStringOpt(data, 'email', 254) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /admins/{adminUid} {
+      allow get: if isOwner(adminUid) || isAppAdmin();
+      allow list: if isAppAdmin();
+
+      allow create: if isSuperAdmin() &&
+                       isValidId(adminUid) &&
+                       incoming().addedBy == request.auth.uid &&
+                       incoming().keys().hasAll(['uid', 'displayName', 'addedBy', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['uid', 'displayName', 'email', 'addedBy', 'createdAt', 'updatedAt']) &&
+                       isValidAdminMember(incoming(), adminUid);
+
+      allow update: if isSuperAdmin() &&
+                       isValidId(adminUid) &&
+                       incoming().uid == existing().uid &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'updatedAt']) &&
+                       isValidAdminMember(incoming(), adminUid);
+
+      allow delete: if isSuperAdmin();
+    }
+
+    // --- 8. AUDIT LOGS (Immutable append-only activity logs; admin-only read) ---
+    function isValidAuditLog(data) {
+      return data.actorUid is string && data.actorUid.size() >= 1 && data.actorUid.size() <= 128 &&
+             data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 80 &&
+             data.category in ['LOGIN', 'DELETE'] &&
+             data.actionType in [
+               'GOOGLE_SIGN_IN',
+               'GOOGLE_AUTO_SIGN_IN',
+               'PHONE_SIGN_IN',
+               'SESSION_OPENED',
+               'DELETE_CHAT_MESSAGE',
+               'DELETE_CHAT_PHOTO',
+               'DELETE_GROUP_MESSAGE_EVERYONE',
+               'DELETE_GROUP_PHOTO_EVERYONE',
+               'DELETE_GROUP_MESSAGE_FOR_ME',
+               'DELETE_GROUP_PHOTO_FOR_ME',
+               'DELETE_GROUP',
+               'DELETE_PROFILE_PHOTO',
+               'DELETE_CONTACT',
+               'DELETE_ACCOUNT'
+             ] &&
+             isValidStringOpt(data, 'actorEmail', 254) &&
+             isValidStringOpt(data, 'actorPhone', 32) &&
+             isValidStringOpt(data, 'actorPhotoUrl', 120000) &&
+             isValidStringOpt(data, 'targetType', 32) &&
+             isValidStringOpt(data, 'targetId', 128) &&
+             isValidStringOpt(data, 'targetName', 120) &&
+             isValidStringOpt(data, 'previewText', 300) &&
+             isValidStringOpt(data, 'deviceInfo', 120) &&
+             data.timestamp is timestamp && data.timestamp <= request.time;
+    }
+
+    match /auditLogs/{logId} {
+      allow get, list: if isAppAdmin();
+
+      allow create: if isSignedIn() &&
+                       isValidId(logId) &&
+                       incoming().actorUid == request.auth.uid &&
+                       incoming().keys().hasAll(['actorUid', 'actorName', 'category', 'actionType', 'timestamp']) &&
+                       incoming().keys().hasOnly([
+                         'actorUid', 'actorName', 'actorEmail', 'actorPhone', 'actorPhotoUrl',
+                         'category', 'actionType', 'targetType', 'targetId', 'targetName',
+                         'previewText', 'deviceInfo', 'timestamp'
+                       ]) &&
+                       isValidAuditLog(incoming());
+
+      allow update: if false;
+      allow delete: if isAppAdmin();
     }
   }
 }
