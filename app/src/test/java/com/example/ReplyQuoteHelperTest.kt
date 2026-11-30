@@ -56,4 +56,23 @@ class ReplyQuoteHelperTest {
         assertTrue(groupFormatted.length <= 300)
         assertTrue(groupFormatted.startsWith("📷 "))
     }
+
+    @Test
+    fun computeDampedSwipeOffset_clampsAndDampsBeyondThreshold() {
+        // Negative/leftward swipe is clamped at 0
+        assertEquals(0f, ReplyQuoteHelper.computeDampedSwipeOffset(0f, -40f, 100f, 160f))
+        // Before threshold moves 1:1
+        assertEquals(60f, ReplyQuoteHelper.computeDampedSwipeOffset(20f, 40f, 100f, 160f))
+        // Past threshold applies 0.35x damping
+        assertEquals(114f, ReplyQuoteHelper.computeDampedSwipeOffset(100f, 40f, 100f, 160f))
+        // Cannot exceed maxPx
+        assertEquals(160f, ReplyQuoteHelper.computeDampedSwipeOffset(155f, 100f, 100f, 160f))
+    }
+
+    @Test
+    fun shouldTriggerSwipeReply_detectsThresholdCrossings() {
+        assertEquals(false, ReplyQuoteHelper.shouldTriggerSwipeReply(99.5f, 100f))
+        assertEquals(true, ReplyQuoteHelper.shouldTriggerSwipeReply(100f, 100f))
+        assertEquals(true, ReplyQuoteHelper.shouldTriggerSwipeReply(145f, 100f))
+    }
 }

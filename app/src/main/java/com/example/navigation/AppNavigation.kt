@@ -226,23 +226,6 @@ private fun AuthenticatedShell(
 
     val navController = rememberNavController()
 
-    val pendingNavTarget by container.notificationMonitor.pendingNavTarget.collectAsStateWithLifecycle()
-    LaunchedEffect(pendingNavTarget) {
-        val target = pendingNavTarget ?: return@LaunchedEffect
-        when (target.type) {
-            "chat" -> navController.navigate(Routes.chatDetail(target.targetId)) {
-                launchSingleTop = true
-            }
-            "group" -> navController.navigate(Routes.groupChat(target.targetId)) {
-                launchSingleTop = true
-            }
-            "call" -> navController.navigate(Routes.activeCall(target.targetId)) {
-                launchSingleTop = true
-            }
-        }
-        container.notificationMonitor.consumePendingNavTarget()
-    }
-
     val homeViewModel: HomeViewModel = viewModel(
         key = "home_$currentUserId",
         factory = viewModelFactory {
@@ -288,6 +271,30 @@ private fun AuthenticatedShell(
             }
         }
     )
+
+    val pendingNavTarget by container.notificationMonitor.pendingNavTarget.collectAsStateWithLifecycle()
+    LaunchedEffect(pendingNavTarget) {
+        val target = pendingNavTarget ?: return@LaunchedEffect
+        when (target.type) {
+            "chat" -> navController.navigate(Routes.chatDetail(target.targetId)) {
+                launchSingleTop = true
+            }
+            "group" -> navController.navigate(Routes.groupChat(target.targetId)) {
+                launchSingleTop = true
+            }
+            "call" -> {
+                com.example.notifications.ManojSonaliMessagingService.cancelCallNotification(context, target.targetId)
+                callsViewModel.stopIncomingRingtone(target.targetId)
+                if (target.autoAcceptCall) {
+                    callsViewModel.requestAutoAccept(target.targetId)
+                }
+                navController.navigate(Routes.activeCall(target.targetId)) {
+                    launchSingleTop = true
+                }
+            }
+        }
+        container.notificationMonitor.consumePendingNavTarget()
+    }
 
     val profileSettingsViewModel: ProfileSettingsViewModel = viewModel(
         key = "profile_$currentUserId",
@@ -600,10 +607,13 @@ private fun AuthenticatedShell(
                     IncomingCallBanner(
                         call = call,
                         onAccept = {
+                            com.example.notifications.ManojSonaliMessagingService.cancelCallNotification(context, call.id)
                             callsViewModel.stopIncomingRingtone(call.id)
+                            callsViewModel.requestAutoAccept(call.id)
                             navController.navigate(Routes.activeCall(call.id))
                         },
                         onDecline = {
+                            com.example.notifications.ManojSonaliMessagingService.cancelCallNotification(context, call.id)
                             callsViewModel.rejectCall(call.id, isGroupCall = call.groupCall)
                         }
                     )

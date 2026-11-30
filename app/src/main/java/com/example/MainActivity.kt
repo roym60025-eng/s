@@ -1,6 +1,7 @@
 package com.example
 
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -23,6 +24,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        updateLockScreenForCallIntent(intent)
 
         val container = (application as ManojSonaliApp).container
         container.notificationMonitor.onNotificationIntent(intent)
@@ -72,7 +74,17 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        updateLockScreenForCallIntent(intent)
         val container = (application as ManojSonaliApp).container
         container.notificationMonitor.onNotificationIntent(intent)
+    }
+
+    private fun updateLockScreenForCallIntent(intent: Intent?) {
+        if (intent?.getStringExtra(com.example.notifications.ManojSonaliMessagingService.EXTRA_NAV_TYPE) == "call" &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1
+        ) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        }
     }
 }

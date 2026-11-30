@@ -996,6 +996,11 @@ private fun GroupMessageBubble(
     val padH = if (!message.isDeleted && message.messageType == MessageType.IMAGE) 4.dp else 14.dp
     val padV = if (!message.isDeleted && message.messageType == MessageType.IMAGE) 4.dp else 10.dp
 
+    com.example.messaging.SwipeToReplyContainer(
+        enabled = !message.isDeleted,
+        onReply = onReply,
+        modifier = Modifier.testTag("group_swipe_reply_${message.id}")
+    ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = if (isMine) Alignment.End else Alignment.Start
@@ -1240,6 +1245,7 @@ private fun GroupMessageBubble(
                 onToggleReaction = onReact
             )
         }
+    }
     }
 }
 

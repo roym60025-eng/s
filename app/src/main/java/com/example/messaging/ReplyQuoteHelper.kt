@@ -56,4 +56,23 @@ object ReplyQuoteHelper {
 
     fun fromGroupMessage(message: GroupMessage): String =
         formatReplyPreviewText(message.messageType, message.text, message.mediaName)
+
+    fun computeDampedSwipeOffset(
+        currentPx: Float,
+        dragDeltaPx: Float,
+        triggerPx: Float,
+        maxPx: Float
+    ): Float {
+        if (maxPx <= 0f) return 0f
+        val safeTrigger = triggerPx.coerceAtLeast(1f)
+        val effectiveDelta = if (currentPx >= safeTrigger && dragDeltaPx > 0f) {
+            dragDeltaPx * 0.35f
+        } else {
+            dragDeltaPx
+        }
+        return (currentPx + effectiveDelta).coerceIn(0f, maxPx)
+    }
+
+    fun shouldTriggerSwipeReply(offsetPx: Float, triggerPx: Float): Boolean =
+        triggerPx > 0f && offsetPx >= triggerPx
 }

@@ -1,7 +1,12 @@
 package com.example.notifications
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import com.example.calls.CallRingtoneController
 import com.example.data.local.PreferencesDataStore
 import com.example.data.repository.AuthAndUserRepository
@@ -27,7 +32,8 @@ import kotlinx.coroutines.launch
 
 data class NotificationNavTarget(
     val type: String,
-    val targetId: String
+    val targetId: String,
+    val autoAcceptCall: Boolean = false
 )
 
 class IncomingNotificationMonitor(
@@ -71,9 +77,11 @@ class IncomingNotificationMonitor(
     fun onNotificationIntent(intent: Intent?) {
         val type = intent?.getStringExtra(ManojSonaliMessagingService.EXTRA_NAV_TYPE) ?: return
         val targetId = intent.getStringExtra(ManojSonaliMessagingService.EXTRA_NAV_ID) ?: return
-        _pendingNavTarget.value = NotificationNavTarget(type, targetId)
+        val autoAccept = intent.getBooleanExtra(ManojSonaliMessagingService.EXTRA_AUTO_ACCEPT_CALL, false)
+        _pendingNavTarget.value = NotificationNavTarget(type, targetId, autoAccept)
         intent.removeExtra(ManojSonaliMessagingService.EXTRA_NAV_TYPE)
         intent.removeExtra(ManojSonaliMessagingService.EXTRA_NAV_ID)
+        intent.removeExtra(ManojSonaliMessagingService.EXTRA_AUTO_ACCEPT_CALL)
     }
 
     fun consumePendingNavTarget() {
@@ -337,34 +345,48 @@ class IncomingNotificationMonitor(
 
                 suspend fun triggerIncomingAlert(call: CallSession, usersMap: Map<String, UserProfile>) {
                     activeRingingCallIds.add(call.id)
-                    callRingtoneController.startRinging(call.id)
-                    if (!isAppInForeground) {
-                        val isVideo = call.typeEnum == CallType.VIDEO
-                        val kind = if (isVideo) "video" else "voice"
-                        val callerName = call.callerName ?: usersMap[call.callerId]?.displayName ?: "Caller"
-                        val title = if (call.groupCall) {
-                            "${call.groupName ?: "Group"} · $callerName"
-                        } else {
-                            callerName
-                        }
-                        val body = if (call.groupCall) {
-                            "Incoming group $kind call"
-                        } else {
-                            "Incoming $kind call"
-                        }
-                        val callerPhoto = call.callerPhotoUrl ?: usersMap[call.callerId]?.photoUrl
-                        ManojSonaliMessagingService.showNotificationAsync(
-                            context = appContext,
-                            type = "call",
-                            title = title,
-                            body = body,
-                            targetId = call.id,
-                            senderPhotoUrl = callerPhoto,
-                            senderName = callerName,
-                            isVideoCall = isVideo,
-                            silent = true
-                        )
+                    val canNotify = NotificationManagerCompat.from(appContext).areNotificationsEnabled() &&
+                        (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                            ContextCompat.checkSelfPermission(
+                                appContext,
+                                Manifest.permission.POST_NOTIFICATIONS
+                            ) == PackageManager.PERMISSION_GRANTED)
+
+                    if (isAppInForeground) {
+                        callRingtoneController.startRinging(call.id)
+                        return
                     }
+
+                    if (!canNotify) {
+                        callRingtoneController.startRinging(call.id)
+                        return
+                    }
+
+                    val isVideo = call.typeEnum == CallType.VIDEO
+                    val kind = if (isVideo) "video" else "voice"
+                    val callerName = call.callerName ?: usersMap[call.callerId]?.displayName ?: "Caller"
+                    val title = if (call.groupCall) {
+                        "${call.groupName ?: "Group"} · $callerName"
+                    } else {
+                        callerName
+                    }
+                    val body = if (call.groupCall) {
+                        "Incoming group $kind call"
+                    } else {
+                        "Incoming $kind call"
+                    }
+                    val callerPhoto = call.callerPhotoUrl ?: usersMap[call.callerId]?.photoUrl
+                    ManojSonaliMessagingService.showNotificationAsync(
+                        context = appContext,
+                        type = "call",
+                        title = title,
+                        body = body,
+                        targetId = call.id,
+                        senderPhotoUrl = callerPhoto,
+                        senderName = callerName,
+                        isVideoCall = isVideo,
+                        silent = false
+                    )
                 }
 
                 combine(
@@ -392,7 +414,8 @@ class IncomingNotificationMonitor(
                         val recentCutoff = System.currentTimeMillis() - 90_000L
                         calls.forEach { call ->
                             seenCallIds.add(call.id)
-                            val startedMs = call.startedAt?.toDate()?.time ?: 0L
+                            val startedMs = call.startedAt?.toDate()?.time
+                                ?: if (call.statusEnum == CallStatus.RINGING) System.currentTimeMillis() else 0L
                             if (allowCalls && startedMs >= recentCutoff && isIncomingRingingForMe(call, blocked)) {
                                 triggerIncomingAlert(call, usersMap)
                             }

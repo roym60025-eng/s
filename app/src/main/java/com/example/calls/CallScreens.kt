@@ -351,6 +351,8 @@ fun ActiveCallScreen(
     val isSpeaker by viewModel.isSpeakerOn.collectAsStateWithLifecycle()
     val connState by viewModel.connectionState.collectAsStateWithLifecycle()
 
+    val pendingAutoAcceptCallId by viewModel.pendingAutoAcceptCallId.collectAsStateWithLifecycle()
+
     var hasPermissions by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
@@ -361,12 +363,16 @@ fun ActiveCallScreen(
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         )
     }
+    var permissionsResolved by remember {
+        mutableStateOf(hasPermissions && hasCameraPermission)
+    }
 
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { map ->
         hasPermissions = map[Manifest.permission.RECORD_AUDIO] == true
         hasCameraPermission = map[Manifest.permission.CAMERA] == true
+        permissionsResolved = true
     }
 
     LaunchedEffect(Unit) {
@@ -394,11 +400,26 @@ fun ActiveCallScreen(
         onCallClosed()
     }
 
-    LaunchedEffect(session, hasPermissions, hasCameraPermission) {
+    LaunchedEffect(session, hasPermissions, hasCameraPermission, permissionsResolved, pendingAutoAcceptCallId) {
         val s = session ?: return@LaunchedEffect
         if (s.statusEnum == CallStatus.ENDED || s.statusEnum == CallStatus.REJECTED || s.statusEnum == CallStatus.MISSED) {
             closeScreenSafely(endRemoteCall = false)
         } else if (!isClosing) {
+            val shouldAutoAccept = pendingAutoAcceptCallId == s.id && permissionsResolved
+            if (shouldAutoAccept) {
+                val canAcceptOneToOne = !s.groupCall &&
+                    s.callerId != viewModel.currentUserId &&
+                    s.statusEnum == CallStatus.RINGING
+                val canAcceptGroup = s.groupCall &&
+                    viewModel.currentUserId !in s.activeParticipantIds &&
+                    s.callerId != viewModel.currentUserId &&
+                    (s.statusEnum == CallStatus.RINGING || s.statusEnum == CallStatus.ACCEPTED)
+                if (canAcceptOneToOne || canAcceptGroup) {
+                    viewModel.consumeAutoAccept(s.id)
+                    viewModel.acceptIncomingCall(s, hasPermissions, hasCameraPermission)
+                    return@LaunchedEffect
+                }
+            }
             if (!s.groupCall && s.callerId != viewModel.currentUserId && s.statusEnum == CallStatus.RINGING) {
                 viewModel.startIncomingRingtone(s.id)
             } else if (s.statusEnum == CallStatus.ACCEPTED) {

@@ -24,6 +24,7 @@ class ManojSonaliApp : Application(), ImageLoaderFactory {
         val user = firebaseAuth.currentUser
         if (user != null) {
             container.notificationMonitor.start(user.uid)
+            BackgroundNotificationService.start(this)
         } else {
             container.notificationMonitor.stop()
             BackgroundNotificationService.stop(this)

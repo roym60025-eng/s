@@ -77,6 +77,7 @@ class ManojSonaliMessagingService : FirebaseMessagingService() {
 
         const val EXTRA_NAV_TYPE = "extra_nav_type"
         const val EXTRA_NAV_ID = "extra_nav_id"
+        const val EXTRA_AUTO_ACCEPT_CALL = "extra_auto_accept_call"
 
         private const val GROUP_KEY_MESSAGES = "com.example.notifications.GROUP_MESSAGES"
         private val notificationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -201,7 +202,9 @@ class ManojSonaliMessagingService : FirebaseMessagingService() {
             val notificationId = "${type}:${targetId ?: title}".hashCode()
 
             val openIntent = Intent(context, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
                 if (navType != null && targetId != null) {
                     putExtra(EXTRA_NAV_TYPE, navType)
                     putExtra(EXTRA_NAV_ID, targetId)
@@ -273,20 +276,42 @@ class ManojSonaliMessagingService : FirebaseMessagingService() {
                         )
                     }
 
+                    val answerPendingIntent = if (targetId != null) {
+                        val answerIntent = Intent(context, MainActivity::class.java).apply {
+                            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                                Intent.FLAG_ACTIVITY_CLEAR_TOP
+                            putExtra(EXTRA_NAV_TYPE, "call")
+                            putExtra(EXTRA_NAV_ID, targetId)
+                            putExtra(EXTRA_AUTO_ACCEPT_CALL, true)
+                        }
+                        PendingIntent.getActivity(
+                            context,
+                            notificationId * 31 + 4,
+                            answerIntent,
+                            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                        )
+                    } else {
+                        openPendingIntent
+                    }
+
                     builder
                         .setCategory(NotificationCompat.CATEGORY_CALL)
+                        .setContentTitle(title)
+                        .setContentText(body)
                         .setSubText(if (isVideoCall) "Incoming Video Call" else "Incoming Voice Call")
                         .setOngoing(true)
                         .setAutoCancel(false)
                         .setTimeoutAfter(45_000L)
                         .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                        .setFullScreenIntent(openPendingIntent, true)
 
                     val callStyled = if (declinePendingIntent != null) {
                         runCatching {
                             val callStyle = NotificationCompat.CallStyle.forIncomingCall(
                                 callerPerson,
                                 declinePendingIntent,
-                                openPendingIntent
+                                answerPendingIntent
                             )
                             builder.setStyle(callStyle)
                             true
@@ -297,14 +322,12 @@ class ManojSonaliMessagingService : FirebaseMessagingService() {
 
                     if (!callStyled) {
                         builder
-                            .setContentTitle(title)
-                            .setContentText(body)
                             .setStyle(
                                 NotificationCompat.BigTextStyle()
                                     .setBigContentTitle(title)
                                     .bigText(body)
                             )
-                            .addAction(0, "Answer", openPendingIntent)
+                            .addAction(0, "Answer", answerPendingIntent)
                         if (declinePendingIntent != null) {
                             builder.addAction(0, "Decline", declinePendingIntent)
                         }

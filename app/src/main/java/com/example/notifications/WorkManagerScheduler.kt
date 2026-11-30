@@ -31,6 +31,7 @@ class IncomingMessageSyncWorker(
         val app = applicationContext as? ManojSonaliApp ?: return Result.success()
         val container = app.container
         val uid = container.auth.currentUser?.uid ?: return Result.success()
+        BackgroundNotificationService.start(applicationContext)
 
         return try {
             val settingsSnap = container.firestore
@@ -132,23 +133,42 @@ class IncomingMessageSyncWorker(
                     .await()
                 val calls = callSnaps.toObjects(CallSession::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                 calls.forEach { call ->
-                    val startedMs = call.startedAt?.toDate()?.time ?: 0L
-                    if (call.receiverId == uid &&
-                        call.statusEnum == CallStatus.RINGING &&
+                    val startedMs = call.startedAt?.toDate()?.time
+                        ?: if (call.statusEnum == CallStatus.RINGING) System.currentTimeMillis() else 0L
+                    val isIncomingOneToOne = !call.groupCall &&
+                        call.receiverId == uid &&
+                        call.statusEnum == CallStatus.RINGING
+                    val isIncomingGroup = call.groupCall &&
+                        call.callerId != uid &&
+                        uid !in call.activeParticipantIds &&
+                        (call.statusEnum == CallStatus.RINGING || call.statusEnum == CallStatus.ACCEPTED)
+                    if ((isIncomingOneToOne || isIncomingGroup) &&
                         call.callerId !in blocked &&
                         startedMs >= cutoff
                     ) {
                         val isVideo = call.typeEnum == CallType.VIDEO
                         val kind = if (isVideo) "video" else "voice"
+                        val callerName = call.callerName ?: "Caller"
+                        val title = if (call.groupCall) {
+                            "${call.groupName ?: "Group"} · $callerName"
+                        } else {
+                            callerName
+                        }
+                        val body = if (call.groupCall) {
+                            "Incoming group $kind call"
+                        } else {
+                            "Incoming $kind call"
+                        }
                         ManojSonaliMessagingService.showNotificationAsync(
                             context = applicationContext,
                             type = "call",
-                            title = call.callerName ?: "Incoming Call",
-                            body = "Incoming $kind call",
+                            title = title,
+                            body = body,
                             targetId = call.id,
                             senderPhotoUrl = call.callerPhotoUrl,
-                            senderName = call.callerName,
-                            isVideoCall = isVideo
+                            senderName = callerName,
+                            isVideoCall = isVideo,
+                            silent = false
                         )
                     }
                 }

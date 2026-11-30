@@ -48,6 +48,21 @@ class CallsViewModel(
     private val _callError = MutableStateFlow<String?>(null)
     val callError: StateFlow<String?> = _callError.asStateFlow()
 
+    private val _pendingAutoAcceptCallId = MutableStateFlow<String?>(null)
+    val pendingAutoAcceptCallId: StateFlow<String?> = _pendingAutoAcceptCallId.asStateFlow()
+
+    fun requestAutoAccept(callId: String) {
+        if (callId.isNotBlank()) {
+            _pendingAutoAcceptCallId.value = callId
+        }
+    }
+
+    fun consumeAutoAccept(callId: String) {
+        if (_pendingAutoAcceptCallId.value == callId) {
+            _pendingAutoAcceptCallId.value = null
+        }
+    }
+
     fun clearCallError() {
         _callError.value = null
     }

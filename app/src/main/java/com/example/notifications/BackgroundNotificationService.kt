@@ -1,6 +1,7 @@
 package com.example.notifications
 
 import android.Manifest
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -12,6 +13,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -90,6 +92,26 @@ class BackgroundNotificationService : Service() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
         IncomingMessageSyncWorker.scheduleExpeditedCheck(applicationContext)
+        val app = applicationContext as? ManojSonaliApp
+        if (app?.container?.auth?.currentUser != null) {
+            runCatching {
+                val restartIntent = Intent(applicationContext, NotificationKeepAliveReceiver::class.java).apply {
+                    action = NotificationKeepAliveReceiver.ACTION_RESTART_LISTENER
+                }
+                val restartPending = PendingIntent.getBroadcast(
+                    applicationContext,
+                    RESTART_ALARM_REQUEST_CODE,
+                    restartIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val alarmManager = getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+                alarmManager?.setAndAllowWhileIdle(
+                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                    SystemClock.elapsedRealtime() + 1500L,
+                    restartPending
+                )
+            }
+        }
     }
 
     private fun ensureBackgroundChannel() {
@@ -115,6 +137,7 @@ class BackgroundNotificationService : Service() {
     companion object {
         const val CHANNEL_BACKGROUND_SYNC = "channel_background_sync"
         private const val FOREGROUND_NOTIFICATION_ID = 9001
+        private const val RESTART_ALARM_REQUEST_CODE = 9002
 
         @Volatile
         var isRunning: Boolean = false

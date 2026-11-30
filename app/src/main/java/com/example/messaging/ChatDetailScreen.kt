@@ -1142,6 +1142,11 @@ private fun ChatMessageBubble(
     val textColor = if (isDark) Color(0xFFE9EDEF) else DeepIndigoInk
     val metaColor = if (isDark) MutedSlateDark else MutedSlateLight
 
+    SwipeToReplyContainer(
+        enabled = !message.isDeleted,
+        onReply = onReply,
+        modifier = Modifier.testTag("chat_swipe_reply_${message.id}")
+    ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = if (isMine) Alignment.End else Alignment.Start
@@ -1424,5 +1429,6 @@ private fun ChatMessageBubble(
                 onToggleReaction = onReact
             )
         }
+    }
     }
 }
